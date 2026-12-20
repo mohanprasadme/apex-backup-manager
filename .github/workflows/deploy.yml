@@ -1,0 +1,73 @@
+# Builds Apex and installs it on the Apex server every time code lands on main.
+# Runs on the self-hosted runner installed on that server (label: apex-server) by deploy/setup-server.ps1,
+# so the server never has to be reachable from the internet.
+name: Deploy Apex to server
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backup_app/**"
+      - "packaging/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch: {}          # "Run workflow" button in the Actions tab
+
+concurrency:
+  group: apex-deploy
+  cancel-in-progress: false      # never stop a deploy half way
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, windows, apex-server]
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build tools
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r packaging\requirements-build.txt
+
+      - name: Check the code compiles
+        run: |
+          python -m py_compile backup_app\app.py backup_app\launcher.py backup_app\version.py packaging\installer.py
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Build the installers
+        run: powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+
+      - name: Install the new version on this server
+        env:
+          RUNNER_TRACKING_ID: ""   # keep Apex running after this job ends
+        run: |
+          $setup = Resolve-Path release\ApexBackup-Setup.exe
+          # --server keeps the existing data folder (jobs, users, logs) and restarts Apex.
+          Start-Process -FilePath $setup -ArgumentList "--silent","--server","--no-firewall","--launch"
+          $deadline = (Get-Date).AddMinutes(5)
+          do { Start-Sleep 5; $p = Get-Process ApexBackup-Setup -ErrorAction SilentlyContinue } while ($p -and (Get-Date) -lt $deadline)
+          if ($p) { Write-Error "Installer did not finish within 5 minutes"; exit 1 }
+
+      - name: Check Apex is answering
+        run: |
+          $want = (Select-String -Path backup_app\version.py -Pattern 'VERSION = "(.+)"').Matches[0].Groups[1].Value
+          for ($i = 0; $i -lt 24; $i++) {
+            try {
+              $v = Invoke-RestMethod http://127.0.0.1:8002/api/version -TimeoutSec 5
+              if ($v.version -eq $want) { "Apex $($v.version) is running (ui $($v.ui))"; exit 0 }
+            } catch { }
+            Start-Sleep 5
+          }
+          Write-Error "Apex did not come back on port 8002 with version $want"
+          exit 1

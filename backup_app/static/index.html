@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Apex · Backup Manager</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path fill='%236366f1' d='M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5z'/></svg>">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo">
+        <svg viewBox="0 0 24 24"><ellipse cx="12" cy="5.5" rx="8" ry="3"/><path d="M4 5.5v13c0 1.7 3.6 3 8 3s8-1.3 8-3v-13"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>
+      </div>
+      <div>
+        <div class="brand-name">Apex</div>
+        <div class="brand-sub">Database Backup Manager</div>
+      </div>
+    </div>
+
+    <nav class="nav">
+      <a href="#dashboard" data-route="dashboard"><span data-icon="home"></span>Dashboard</a>
+      <a href="#jobs" data-route="jobs"><span data-icon="db"></span>Backup Jobs <em class="nav-count" id="navJobCount">0</em></a>
+      <a href="#create" data-route="create"><span data-icon="plusCircle"></span>Create Job</a>
+      <a href="#schedules" data-route="schedules"><span data-icon="calendar"></span>Schedules</a>
+      <a href="#history" data-route="history"><span data-icon="file"></span>Logs</a>
+      <a href="#alerts" data-route="alerts"><span data-icon="bell"></span>Alert Emails</a>
+      <div class="nav-sep" data-admin hidden>Administration</div>
+      <a href="#users" data-route="users" data-admin hidden><span data-icon="users"></span>Users<span class="nav-new" id="navUserNew" hidden></span></a>
+      <a href="#mail" data-route="mail" data-admin hidden><span data-icon="mail"></span>Mail Settings</a>
+      <a href="#share" data-route="share" data-admin hidden><span data-icon="share"></span>Share Apex</a>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="health" id="healthBox">
+        <div class="health-head"><span class="dot live" id="healthDot"></span><b id="healthText">System Healthy</b></div>
+        <div class="health-row"><span>Jobs Running</span><b id="hRunning">0</b></div>
+        <div class="health-row"><span>Last Backup</span><b id="hLast">—</b></div>
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <h1 id="pageTitle">Dashboard</h1>
+        <p id="pageSub" class="muted">Overview of your backup activity</p>
+      </div>
+      <div class="topbar-actions">
+        <button class="update-btn" id="updateBtn" title="Get the latest version of Apex from the server">
+          <span data-icon="refresh"></span><span class="lbl-txt">Update</span><i class="bell-dot" id="updateDot" hidden></i>
+        </button>
+        <div class="menu-wrap">
+          <button class="bell" id="bellBtn" title="Notifications"><span data-icon="bell"></span><i class="bell-dot" id="bellDot" hidden></i></button>
+          <div class="dropdown notif" id="notifMenu"></div>
+        </div>
+        <div class="menu-wrap">
+          <button class="user-chip" id="userChip">
+            <span class="user-avatar" id="userInitial">A</span>
+            <span class="user-meta"><strong id="userName">admin</strong><span id="userRole">Administrator</span></span>
+            <span data-icon="chevronDown"></span>
+          </button>
+          <div class="dropdown" id="userMenu">
+            <button id="pwBtn"><span data-icon="lock"></span> Change password</button>
+            <button id="logoutBtn" class="danger"><span data-icon="logout"></span> Sign out</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <section id="view"></section>
+  </main>
+
+  <!-- Folder browser modal -->
+  <div class="modal" id="browseModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h3>Choose Folder</h3>
+          <p class="muted small">Browse this machine or type a network path like <code>\\server\share</code></p>
+        </div>
+        <button class="icon-btn" data-close><span data-icon="x"></span></button>
+      </div>
+      <div class="browse-bar">
+        <button class="btn btn-ghost btn-sm" id="browseUp" title="Up one level"><span data-icon="arrowUp"></span></button>
+        <input id="browsePath" class="input" placeholder="C:\ or \\192.168.1.10\share">
+        <button class="btn btn-ghost btn-sm" id="browseGo">Go</button>
+      </div>
+      <div class="browse-list" id="browseList"></div>
+      <div class="modal-foot">
+        <div class="mkdir">
+          <input id="newFolderName" class="input input-sm" placeholder="New folder name">
+          <button class="btn btn-ghost btn-sm" id="mkdirBtn"><span data-icon="folderPlus"></span> Create</button>
+        </div>
+        <div class="row-gap">
+          <button class="btn btn-ghost" data-close>Cancel</button>
+          <button class="btn btn-primary" id="browseSelect">Select this folder</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Confirm modal -->
+  <div class="modal" id="confirmModal">
+    <div class="modal-card modal-sm">
+      <div class="confirm-icon"><span data-icon="alert"></span></div>
+      <h3 id="confirmTitle">Are you sure?</h3>
+      <p class="muted" id="confirmText"></p>
+      <div class="modal-foot center">
+        <button class="btn btn-ghost" data-close>Cancel</button>
+        <button class="btn btn-danger" id="confirmOk">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Run details modal -->
+  <div class="modal" id="runModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>Run Details</h3>
+        <button class="icon-btn" data-close><span data-icon="x"></span></button>
+      </div>
+      <div id="runDetail"></div>
+    </div>
+  </div>
+
+  <!-- Change password modal -->
+  <div class="modal" id="pwModal">
+    <div class="modal-card modal-sm">
+      <div class="modal-head">
+        <div>
+          <h3>Change password</h3>
+          <p class="muted small">At least 8 characters, with letters and numbers.</p>
+        </div>
+        <button class="icon-btn" data-close><span data-icon="x"></span></button>
+      </div>
+      <form id="pwForm" class="pw-form">
+        <input type="text" name="username" autocomplete="username" hidden>
+        <label class="lbl">Current password<input class="input" type="password" id="pwCurrent" autocomplete="current-password"></label>
+        <label class="lbl">New password<input class="input" type="password" id="pwNew" autocomplete="new-password"></label>
+        <label class="lbl">Confirm new password<input class="input" type="password" id="pwConfirm" autocomplete="new-password"></label>
+        <div class="modal-foot">
+          <span></span>
+          <div class="row-gap">
+            <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+            <button type="submit" class="btn btn-primary">Update password</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Add / edit user modal -->
+  <div class="modal" id="userModal">
+    <div class="modal-card" style="width:520px">
+      <div class="modal-head">
+        <div>
+          <h3 id="userModalTitle">Add user</h3>
+          <p class="muted small" id="userModalSub">Create a sign-in for someone else.</p>
+        </div>
+        <button class="icon-btn" data-close><span data-icon="x"></span></button>
+      </div>
+      <form id="userForm" class="pw-form" autocomplete="off">
+        <label class="lbl">Employee number<input class="input" id="uName" maxlength="32" placeholder="e.g. en10140"></label>
+        <label class="lbl">Email<input class="input" id="uEmail" type="email" placeholder="name@company.com"></label>
+        <div class="lbl">Role
+          <div class="seg" id="uRole">
+            <button type="button" data-role="operator">Operator</button>
+            <button type="button" data-role="admin">Administrator</button>
+          </div>
+          <span class="hint" id="uRoleHint"></span>
+        </div>
+        <div id="uPwMode" class="lbl">Password
+          <div class="seg">
+            <button type="button" data-pwmode="self">Employee sets it</button>
+            <button type="button" data-pwmode="link">Email link now</button>
+            <button type="button" data-pwmode="set">Set it now</button>
+          </div>
+        </div>
+        <label class="lbl" id="uPwWrap"><span id="uPwLabel">Password</span><input class="input" id="uPw" type="password" autocomplete="new-password" placeholder="At least 8 characters, letters and numbers"></label>
+        <div class="hint" id="uLinkHint" hidden></div>
+        <div class="modal-foot">
+          <span></span>
+          <div class="row-gap">
+            <button type="button" class="btn btn-ghost" data-close>Cancel</button>
+            <button type="submit" class="btn btn-primary" id="userSave">Create user</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toasts"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

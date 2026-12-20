@@ -1,0 +1,30 @@
+# Built installers and PyInstaller output (rebuilt by GitHub Actions on the server)
+release/
+build/
+dist/
+*.spec.bak
+
+# App data: SQLite database and encryption keys. NEVER commit these:
+# they hold users, saved database passwords and the key that decrypts them.
+data/
+backup_app/data/
+migration/
+*.db
+*.db-journal
+secret.key
+session.key
+apex-data*.zip
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Logs and editor files
+*.log
+*.bak
+*.bak[0-9]*
+.vscode/
+.idea/
+Thumbs.db
