@@ -120,6 +120,87 @@ def no_cache(resp):
 scheduler = BackgroundScheduler(job_defaults={"coalesce": True, "max_instances": 1, "misfire_grace_time": 300})
 running_jobs = set()
 running_lock = threading.Lock()
+stop_requests = {}  # job_id -> {"event": Event, "by": username, "cancel": [callables]}
+_run_ctx = threading.local()  # the stop request of the backup running on this thread
+
+
+class BackupStopped(Exception):
+    """A user pressed Stop; the run ends as 'stopped' and its partial files are removed."""
+
+
+def stop_point():
+    """Raise BackupStopped if Stop was pressed for the backup running on this thread."""
+    req = getattr(_run_ctx, "req", None)
+    if req and req["event"].is_set():
+        raise BackupStopped()
+
+
+def stopping():
+    req = getattr(_run_ctx, "req", None)
+    return bool(req and req["event"].is_set())
+
+
+class on_stop:
+    """`with on_stop(fn):` calls fn() if Stop is pressed while the block runs (kill a tool, cancel SQL)."""
+
+    def __init__(self, fn):
+        self.fn, self.req = fn, getattr(_run_ctx, "req", None)
+
+    def __enter__(self):
+        if self.req:
+            self.req["cancel"].append(self.fn)
+            if self.req["event"].is_set():
+                self.fn()
+        return self
+
+    def __exit__(self, *exc):
+        if self.req and self.fn in self.req["cancel"]:
+            self.req["cancel"].remove(self.fn)
+        return False
+
+
+def request_stop(job_id, by):
+    """Ask a running backup to stop. Returns False if it is not running."""
+    with running_lock:
+        req = stop_requests.get(job_id)
+        if not req:
+            return False
+        if not req["event"].is_set():
+            req["by"] = by
+            req["event"].set()
+        cancels = list(req["cancel"])
+    for fn in cancels:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
+    return True
+
+
+def run_tool(cmd, env):
+    """subprocess.run that Stop can kill."""
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    with on_stop(p.kill):
+        out, errtxt = p.communicate()
+    stop_point()
+    return subprocess.CompletedProcess(cmd, p.returncode, out, errtxt)
+
+
+def copy_file_stoppable(src, dst, *_args, **_kw):
+    """shutil.copyfile in 8 MB pieces, checking Stop between pieces."""
+    with open(src, "rb") as fi, open(dst, "wb") as fo:
+        while True:
+            stop_point()
+            chunk = fi.read(8 * 1048576)
+            if not chunk:
+                break
+            fo.write(chunk)
+    try:
+        shutil.copystat(src, dst)
+    except OSError:
+        pass
+    return dst
 
 DEFAULT_PORTS = {"mssql": 1433, "mysql": 3306, "postgres": 5432}
 SYSTEM_DBS = {
@@ -278,6 +359,8 @@ def job_to_dict(row, include_secrets=False):
     d["next_run"] = nrt.strftime("%Y-%m-%d %H:%M:%S") if nrt else None
     with running_lock:
         d["running"] = d["id"] in running_jobs
+        req = stop_requests.get(d["id"])
+        d["stopping"] = bool(req and req["event"].is_set())
     return d
 
 
@@ -548,6 +631,7 @@ def export_table(conn, db_type, table, out_dir, fmt):
                 f.write(f"DROP TABLE IF EXISTS {qname};\n{c2.fetchone()[1]};\n\n")
             col_list = ", ".join(quote_table(db_type, c) for c in cols)
             while True:
+                stop_point()
                 rows = cur.fetchmany(2000)
                 if not rows:
                     break
@@ -602,6 +686,7 @@ def mssql_stream_file(cur, server_file, local_file):
     offset = 1
     with open(local_file, "wb") as f:
         while True:
+            stop_point()
             cur.execute(f"SELECT SUBSTRING(BulkColumn, ?, ?) FROM OPENROWSET(BULK N'{q}', SINGLE_BLOB) AS b",
                         offset, STREAM_CHUNK)
             chunk = cur.fetchone()[0]
@@ -629,6 +714,7 @@ def mssql_full_backups(job, names, work, stamp):
         sep = "/" if ("/" in server_dir and "\\" not in server_dir) else "\\"
         cur = conn.cursor()
         for name in names:
+            stop_point()
             try:
                 server_file = server_dir.rstrip("\\/") + sep + f"{safe_name(name)}_{stamp}.bak"
                 qdb = "[" + name.replace("]", "]]") + "]"
@@ -636,17 +722,21 @@ def mssql_full_backups(job, names, work, stamp):
                 base_sql = f"BACKUP DATABASE {qdb} TO DISK = N'{qpath}' WITH COPY_ONLY, INIT, FORMAT, CHECKSUM, STATS = 10"
                 compressed = not info["express"]
                 try:
-                    cur.execute(base_sql + (", COMPRESSION" if compressed else ""))
-                    while cur.nextset():
-                        pass
-                except Exception as e:  # noqa: BLE001
-                    if compressed and "1844" in str(e):  # edition does not support compression
-                        compressed = False
-                        cur.execute(base_sql)
+                    with on_stop(cur.cancel):  # Stop cancels the BACKUP on the SQL Server
+                        cur.execute(base_sql + (", COMPRESSION" if compressed else ""))
                         while cur.nextset():
                             pass
+                except Exception as e:  # noqa: BLE001
+                    stop_point()
+                    if compressed and "1844" in str(e):  # edition does not support compression
+                        compressed = False
+                        with on_stop(cur.cancel):
+                            cur.execute(base_sql)
+                            while cur.nextset():
+                                pass
                     else:
                         raise
+                stop_point()
 
                 local_file = os.path.join(work, f"{safe_name(name)}.bak")
                 candidates = []
@@ -659,7 +749,7 @@ def mssql_full_backups(job, names, work, stamp):
                 for cand in candidates:
                     try:
                         if os.path.exists(cand):
-                            shutil.copyfile(cand, local_file)
+                            copy_file_stoppable(cand, local_file)
                             os.remove(cand)
                             method = "copied from server"
                             break
@@ -670,6 +760,12 @@ def mssql_full_backups(job, names, work, stamp):
                         share_ok = False  # admin share unreachable; don't retry for other databases
                     try:
                         mssql_stream_file(cur, server_file, local_file)
+                    except BackupStopped:
+                        try:  # don't leave the finished .bak behind on the SQL Server
+                            cur.execute("EXEC master.sys.xp_delete_file 0, ?", server_file)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        raise
                     except Exception as e:  # noqa: BLE001
                         raise RuntimeError(
                             f"Backup was created on the server at {server_file} but could not be copied here "
@@ -684,7 +780,10 @@ def mssql_full_backups(job, names, work, stamp):
                         method += f"; server copy left at {server_file}"
                 size = os.path.getsize(local_file)
                 results.append(f"{name}.bak {fmt_size(size)}{' (compressed)' if compressed else ''}, {method}")
+            except BackupStopped:
+                raise
             except Exception as e:  # noqa: BLE001
+                stop_point()
                 failures.append(f"{name}: {friendly_db_error(e, host, job['db_port'])}")
     finally:
         conn.close()
@@ -712,6 +811,7 @@ def dump_full_backups(job, names, work):
     tool = find_tool("pg_dump" if db_type == "postgres" else "mysqldump")
     results, failures = [], []
     for name in names:
+        stop_point()
         try:
             if tool and db_type == "postgres":
                 plain = job.get("export_format") == "plain"
@@ -724,7 +824,7 @@ def dump_full_backups(job, names, work):
                 cmd = [tool, "-h", host, "-P", port, "-u", job["db_user"], "--single-transaction",
                        "--routines", "--triggers", "--databases", name, "-r", out]
             if tool:
-                res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+                res = run_tool(cmd, env)
                 if res.returncode != 0:
                     raise RuntimeError(res.stderr.strip() or f"{os.path.basename(tool)} failed")
                 results.append(f"{name}: {os.path.basename(out)} {fmt_size(os.path.getsize(out))} ({os.path.basename(tool)})")
@@ -740,7 +840,10 @@ def dump_full_backups(job, names, work):
                 conn.close()
             results.append(f"{name}: {len(tables)} tables, {rows:,} rows (built-in SQL export; "
                            f"install {'pg_dump' if db_type == 'postgres' else 'mysqldump'} for a native dump)")
+        except BackupStopped:
+            raise
         except Exception as e:  # noqa: BLE001
+            stop_point()
             failures.append(f"{name}: {friendly_db_error(e, host, port)}")
     return results, failures
 
@@ -776,6 +879,7 @@ def zip_dir(src, zip_path, arc_root):
             if not files and not dirs:
                 z.writestr(os.path.join(arc_root, rel) + "/", "")
             for fn in files:
+                stop_point()
                 full = os.path.join(root, fn)
                 try:
                     z.write(full, os.path.normpath(os.path.join(arc_root, rel, fn)))
@@ -806,6 +910,8 @@ def run_job(job_id, trigger="manual"):
         if job_id in running_jobs:
             return
         running_jobs.add(job_id)
+        req = stop_requests[job_id] = {"event": threading.Event(), "by": "", "cancel": []}
+    _run_ctx.req = req
 
     started = now_iso()
     with db() as c:
@@ -816,6 +922,7 @@ def run_job(job_id, trigger="manual"):
 
     status, message, size, output = "success", "", 0, ""
     db_files, failures = {}, []
+    partial = []  # what this run wrote so far; removed if the run is stopped
     try:
         dest = job["dest_path"]
         connect_share(dest, job["dest_user"], job["dest_pass"])
@@ -831,21 +938,25 @@ def run_job(job_id, trigger="manual"):
                 raise FileNotFoundError(f"Source path not found: {src}")
             if job["compress"]:
                 output = os.path.join(dest, label + ".zip")
+                partial.append(output)
                 skipped = zip_dir(src, output, os.path.basename(os.path.normpath(src)) or "root")
                 message = "Folder archived successfully" + (f" ({skipped} file(s) skipped - locked/denied)" if skipped else "")
             else:
                 output = os.path.join(dest, label)
+                partial.append(output)
                 if os.path.isfile(src):
                     os.makedirs(output)
-                    shutil.copy2(src, output)
+                    copy_file_stoppable(src, os.path.join(output, os.path.basename(src)))
                 else:
-                    shutil.copytree(src, os.path.join(output, os.path.basename(os.path.normpath(src)) or "root"))
+                    shutil.copytree(src, os.path.join(output, os.path.basename(os.path.normpath(src)) or "root"),
+                                    copy_function=copy_file_stoppable)
                 message = "Folder copied successfully"
         else:
             names = job["db_names"]
             if not names:
                 raise ValueError("No databases selected for backup")
             work = os.path.join(dest, label)
+            partial.append(work)
             os.makedirs(work, exist_ok=True)
             if job["db_type"] == "mssql":
                 results, failures = mssql_full_backups(job, names, work, stamp)
@@ -865,6 +976,7 @@ def run_job(job_id, trigger="manual"):
                 raise AllDatabasesFailed("\n".join(failures))
             if job["compress"]:
                 output = work + ".zip"
+                partial.append(output)
                 zip_dir(work, output, label)
                 shutil.rmtree(work, ignore_errors=True)
             else:
@@ -873,14 +985,24 @@ def run_job(job_id, trigger="manual"):
             if failures:
                 status = "failed"
                 message += "\n\nFailed:\n" + "\n".join(failures)
+        stop_point()
         size = dir_size(output)
         apply_retention(dest, base, job["retention"])
     except Exception as exc:  # noqa: BLE001
-        status, message = "failed", (str(exc) if isinstance(exc, AllDatabasesFailed) else
-                                     friendly_db_error(exc, job["db_host"], job["db_port"])
-                                     if job["job_type"] == "database" else f"{type(exc).__name__}: {exc}")
-        output = ""
-        traceback.print_exc()
+        if isinstance(exc, BackupStopped) or stopping():  # a killed tool can also surface as an error
+            status, output, size, db_files = "stopped", "", 0, {}
+            message = f"Stopped by {req['by'] or 'a user'} before it finished. The partial backup was removed."
+            for p in partial:
+                try:
+                    shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
+                except OSError:
+                    pass
+        else:
+            status, message = "failed", (str(exc) if isinstance(exc, AllDatabasesFailed) else
+                                         friendly_db_error(exc, job["db_host"], job["db_port"])
+                                         if job["job_type"] == "database" else f"{type(exc).__name__}: {exc}")
+            output = ""
+            traceback.print_exc()
     finally:
         finished = now_iso()
         with db() as c:
@@ -889,6 +1011,8 @@ def run_job(job_id, trigger="manual"):
             c.execute("UPDATE jobs SET last_run_at=?, last_status=? WHERE id=?", (finished, status, job_id))
         with running_lock:
             running_jobs.discard(job_id)
+            stop_requests.pop(job_id, None)
+        _run_ctx.req = None
         threading.Thread(target=send_run_alerts, daemon=True, args=(job, {
             "status": status, "message": message, "size": size, "output": output, "started": started,
             "finished": finished, "trigger": trigger, "db_files": db_files, "failures": failures})).start()
@@ -1378,7 +1502,7 @@ def alert_recipients(job, status):
     out = []
     for u in users:
         mode = u["alert_on"] or "all"
-        if mode == "off" or (mode == "fail" and status == "success"):
+        if mode == "off" or (mode == "fail" and status in ("success", "stopped")):
             continue
         owner = job.get("owner_id")
         if u["id"] == owner or (u["role"] == "admin" and (owner is None or u["alert_scope"] == "all")):
@@ -1401,10 +1525,11 @@ def build_alert(job, r, facts, test=False):
     """Return (subject, text, html) for one finished run."""
     from html import escape as h
     ok = r["status"] == "success"
-    partial = not ok and bool(r.get("db_files"))
-    state = ("Backup completed successfully" if ok else
+    halted = r["status"] == "stopped"
+    partial = not ok and not halted and bool(r.get("db_files"))
+    state = ("Backup completed successfully" if ok else "Backup stopped by a user" if halted else
              "Backup partly failed" if partial else "Backup FAILED")
-    color = "#16a34a" if ok else "#d97706" if partial else "#dc2626"
+    color = "#16a34a" if ok else "#64748b" if halted else "#d97706" if partial else "#dc2626"
     is_db = job.get("job_type") == "database"
     try:
         took = dt.datetime.fromisoformat(r["finished"]) - dt.datetime.fromisoformat(r["started"])
@@ -1434,10 +1559,10 @@ def build_alert(job, r, facts, test=False):
             done = name in (r.get("db_files") or {}) and name not in failed
             dbrows.append((name, _fmt_mb(facts.get("sizes", {}).get(name)),
                            fmt_size(r["db_files"][name]) if name in (r.get("db_files") or {}) else "—",
-                           "Completed" if done else "Failed"))
+                           "Completed" if done else "Stopped" if halted else "Failed"))
 
     prefix = "[Apex TEST] " if test else "[Apex] "
-    subject = f"{prefix}{'✅' if ok else '⚠️' if partial else '❌'} {state}: {job['name']}"
+    subject = f"{prefix}{'✅' if ok else '⏹️' if halted else '⚠️' if partial else '❌'} {state}: {job['name']}"
     text = "\n".join(f"{k}: {v}" for k, v in rows)
     if dbrows:
         text += "\n\nDatabases:\n" + "\n".join(f"  {n} - data {d}, backup {b} - {s}" for n, d, b, s in dbrows)
@@ -1938,6 +2063,33 @@ def api_run_job(job_id):
             return err("This job is already running", 409)
     threading.Thread(target=run_job, args=(job_id, "manual"), daemon=True).start()
     return jsonify({"ok": True})
+
+
+def _username():
+    with db() as c:
+        row = c.execute("SELECT username FROM users WHERE id=?", (g.uid,)).fetchone()
+    return row["username"] if row else ""
+
+
+@app.post("/api/jobs/<int:job_id>/stop")
+def api_stop_job(job_id):
+    if not my_job(job_id):
+        return err("Job not found", 404)
+    if not request_stop(job_id, _username()):
+        return err("This job is not running", 409)
+    return jsonify({"ok": True})
+
+
+@app.post("/api/jobs/stop-all")
+def api_stop_all():
+    """Stop every running backup the signed-in user can see (operators: only their own)."""
+    with running_lock:
+        ids = list(running_jobs)
+    by, stopped = _username(), 0
+    for jid in ids:
+        if my_job(jid) and request_stop(jid, by):
+            stopped += 1
+    return jsonify({"ok": True, "stopped": stopped})
 
 
 @app.post("/api/jobs/<int:job_id>/toggle")

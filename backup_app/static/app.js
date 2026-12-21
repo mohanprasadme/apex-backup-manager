@@ -22,6 +22,7 @@
     db: '<ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/>',
     hdd: '<rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 17h.01M10 17h.01"/><path d="M5.5 13 8 4h8l2.5 9"/>',
     play: '<path d="m7 4 13 8-13 8z"/>',
+    stop: '<rect x="6" y="6" width="12" height="12" rx="2"/>',
     edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4z"/>',
     trash: '<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/>',
     check: '<path d="m5 12 5 5L20 7"/>',
@@ -124,8 +125,20 @@
       default: return "Manual only";
     }
   }
+  // Run button, or Stop while the job is running
+  const runOrStop = (j, runLabel, runCls) => j.stopping
+    ? `<button class="btn btn-ghost btn-sm" disabled><span class="spinner"></span> Stopping…</button>`
+    : j.running
+      ? `<button class="btn btn-danger btn-sm" data-action="stopJob" data-id="${j.id}">${icon("stop")} Stop</button>`
+      : `<button class="btn ${runCls} btn-sm" data-action="runJob" data-id="${j.id}">${icon("play")} ${runLabel}</button>`;
+  const stopAllBtn = () => {
+    const n = S.jobs.filter(j => j.running && !j.stopping).length;
+    return n ? `<button class="btn btn-danger" data-action="stopAll">${icon("stop")} Stop all running (${n})</button>` : "";
+  };
   const statusBadge = (st, extra = "") => {
     if (st === "running") return `<span class="badge running"><span class="spinner"></span>Running</span>`;
+    if (st === "stopping") return `<span class="badge stopped"><span class="spinner"></span>Stopping…</span>`;
+    if (st === "stopped") return `<span class="badge stopped">${icon("stop")}Stopped</span>`;
     if (st === "success") return `<span class="badge success">${icon("check")}Success</span>`;
     if (st === "failed") return `<span class="badge failed">${icon("x")}Failed</span>`;
     if (st === "disabled") return `<span class="badge disabled">Paused</span>`;
@@ -315,7 +328,7 @@
   function viewSchedules() {
     const list = [...S.jobs].sort((a, b) => (a.next_run || "9") .localeCompare(b.next_run || "9"));
     return `<div>
-      <div class="toolbar"><div style="flex:1"></div><a href="#create" class="btn btn-primary">${icon("plus")} New Scheduled Job</a></div>
+      <div class="toolbar"><div style="flex:1"></div>${stopAllBtn()}<a href="#create" class="btn btn-primary">${icon("plus")} New Scheduled Job</a></div>
       <div class="card">
         ${list.length ? `<div class="table-wrap" style="padding-top:12px"><table class="table">
           <thead><tr><th>Job Name</th><th>Database</th><th>Schedule</th><th>Next Run</th><th>Last Run</th><th>Enabled</th><th></th></tr></thead><tbody>
@@ -324,10 +337,10 @@
             <td>${esc(engLabel(j))}</td>
             <td>${esc(schedText(j.schedule))}</td>
             <td>${j.enabled && j.next_run ? fmtStamp(j.next_run) : '<span class="muted">—</span>'}</td>
-            <td>${j.running ? statusBadge("running") : j.last_status ? statusBadge(j.last_status) : '<span class="muted">Never</span>'}</td>
+            <td>${j.running ? statusBadge(j.stopping ? "stopping" : "running") : j.last_status ? statusBadge(j.last_status) : '<span class="muted">Never</span>'}</td>
             <td><label class="switch"><input type="checkbox" data-action="toggleJob" data-id="${j.id}" ${j.enabled ? "checked" : ""}><span class="slider"></span></label></td>
             <td style="text-align:right;white-space:nowrap">
-              <button class="btn btn-ghost btn-sm" data-action="runJob" data-id="${j.id}" ${j.running ? "disabled" : ""}>${icon("play")} Run</button>
+              ${runOrStop(j, "Run", "btn-ghost")}
               <a href="#edit/${j.id}" class="btn btn-ghost btn-sm">${icon("edit")} Edit</a></td></tr>`).join("")}
         </tbody></table></div>` : emptyState("calendar", "No jobs yet", "Create a backup job and give it a schedule.",
           `<div style="margin-top:18px"><a href="#create" class="btn btn-primary">${icon("plus")} Create Job</a></div>`)}
@@ -430,6 +443,7 @@
         <div class="search"><span data-icon="search"></span><input class="input" id="jobSearch" placeholder="Search jobs, paths, hosts..." value="${esc(S.jobSearch)}"></div>
         <div class="seg">${seg("all", "All")}${seg("files", "Folders")}${seg("database", "Databases")}</div>
         <div style="flex:1"></div>
+        ${stopAllBtn()}
         <a href="#create" class="btn btn-primary">${icon("plus")} Create Job</a>
       </div>
       ${list.length ? `<div class="jobs-grid">${list.map(jobCard).join("")}</div>`
@@ -444,7 +458,7 @@
     const src = isDb
       ? `${ENGINES[j.db_type]?.label || j.db_type} · ${esc(j.db_host)}${j.db_port ? ":" + j.db_port : ""}<br><span class="muted">${j.db_names.length} database(s): ${esc(j.db_names.join(", "))}</span>`
       : esc(j.source_path);
-    const status = j.running ? "running" : !j.enabled ? "disabled" : j.last_status;
+    const status = j.stopping ? "stopping" : j.running ? "running" : !j.enabled ? "disabled" : j.last_status;
     return `<div class="card job-card ${j.enabled ? "" : "off"}">
       <div class="job-top">
         ${typeIco(j)}
@@ -467,7 +481,7 @@
         ${j.compress ? `<span class="meta-chip">${icon("archive")}ZIP</span>` : ""}
       </div>
       <div class="job-actions">
-        <button class="btn btn-success btn-sm" data-action="runJob" data-id="${j.id}" ${j.running ? "disabled" : ""}>${icon("play")} Run now</button>
+        ${runOrStop(j, "Run now", "btn-success")}
         <a href="#edit/${j.id}" class="btn btn-ghost btn-sm">${icon("edit")} Edit</a>
         <span class="spacer"></span>
         <label class="switch" title="${j.enabled ? "Schedule enabled" : "Schedule paused"}"><input type="checkbox" data-action="toggleJob" data-id="${j.id}" ${j.enabled ? "checked" : ""}><span class="slider"></span></label>
@@ -482,7 +496,7 @@
     const seg = (v, l) => `<button class="${S.histFilter === v ? "active" : ""}" data-action="histFilter" data-val="${v}">${l}</button>`;
     return `<div>
       <div class="toolbar">
-        <div class="seg">${seg("all", "All")}${seg("success", "Success")}${seg("failed", "Failed")}${seg("running", "Running")}</div>
+        <div class="seg">${seg("all", "All")}${seg("success", "Success")}${seg("failed", "Failed")}${seg("stopped", "Stopped")}${seg("running", "Running")}</div>
         <div style="flex:1"></div>
         <button class="btn btn-ghost" data-action="clearHistory">${icon("trash")} Clear history</button>
       </div>
@@ -872,6 +886,20 @@
         try { await api(`/api/jobs/${id}/run`, { method: "POST" }); toast("Backup started", "info"); await refresh(); }
         catch (err) { toast(err.message, "error"); }
         return;
+      case "stopJob": {
+        const j = S.jobs.find(x => x.id === id);
+        if (!(await confirmBox("Stop this backup?", `“${j?.name}” will stop now and the partly written backup is deleted. Its schedule stays on.`, "Stop backup"))) return;
+        try { await api(`/api/jobs/${id}/stop`, { method: "POST" }); toast("Stopping backup…", "info"); await refresh(); }
+        catch (err) { toast(err.message, "error"); }
+        return;
+      }
+      case "stopAll": {
+        const n = S.jobs.filter(j => j.running && !j.stopping).length;
+        if (!(await confirmBox(`Stop all running backups (${n})?`, "Every running backup you can see stops now and its partly written backup is deleted. Schedules stay on.", "Stop all"))) return;
+        try { const r = await api("/api/jobs/stop-all", { method: "POST" }); toast(`Stopping ${r.stopped} backup(s)…`, "info"); await refresh(); }
+        catch (err) { toast(err.message, "error"); }
+        return;
+      }
       case "toggleJob":
         try { const j = await api(`/api/jobs/${id}/toggle`, { method: "POST" }); toast(`${j.name} ${j.enabled ? "enabled" : "paused"}`, "success"); await refresh(); }
         catch (err) { toast(err.message, "error"); }

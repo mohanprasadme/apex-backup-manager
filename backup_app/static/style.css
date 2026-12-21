@@ -238,6 +238,7 @@ label.lbl .req { color: var(--red); }
 .badge.running { background: #e0f2fe; color: #0369a1; }
 .badge.idle { background: #eef2f8; color: var(--muted); }
 .badge.disabled { background: #fef3c7; color: #b45309; }
+.badge.stopped { background: #e2e8f0; color: #475569; }
 .spinner { width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
