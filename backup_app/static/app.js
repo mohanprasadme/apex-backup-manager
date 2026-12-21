@@ -126,14 +126,18 @@
     }
   }
   // Run button, or Stop while the job is running
-  const runOrStop = (j, runLabel, runCls) => j.stopping
-    ? `<button class="btn btn-ghost btn-sm" disabled><span class="spinner"></span> Stopping…</button>`
-    : j.running
-      ? `<button class="btn btn-danger btn-sm" data-action="stopJob" data-id="${j.id}">${icon("stop")} Stop</button>`
-      : `<button class="btn ${runCls} btn-sm" data-action="runJob" data-id="${j.id}">${icon("play")} ${runLabel}</button>`;
+  // Run and Stop side by side; Stop is greyed out until the job is running
+  const runOrStop = (j, runLabel, runCls) =>
+    `<button class="btn ${runCls} btn-sm" data-action="runJob" data-id="${j.id}" ${j.running ? "disabled" : ""}>${icon("play")} ${runLabel}</button>` +
+    (j.stopping
+      ? `<button class="btn btn-ghost btn-sm" disabled><span class="spinner"></span> Stopping…</button>`
+      : j.running
+        ? `<button class="btn btn-danger btn-sm" data-action="stopJob" data-id="${j.id}">${icon("stop")} Stop</button>`
+        : `<button class="btn btn-stop btn-sm" disabled title="Stop is available while this backup is running">${icon("stop")} Stop</button>`);
   const stopAllBtn = () => {
     const n = S.jobs.filter(j => j.running && !j.stopping).length;
-    return n ? `<button class="btn btn-danger" data-action="stopAll">${icon("stop")} Stop all running (${n})</button>` : "";
+    return n ? `<button class="btn btn-danger" data-action="stopAll">${icon("stop")} Stop all running (${n})</button>`
+      : `<button class="btn btn-stop" disabled title="No backups are running">${icon("stop")} Stop all</button>`;
   };
   const statusBadge = (st, extra = "") => {
     if (st === "running") return `<span class="badge running"><span class="spinner"></span>Running</span>`;

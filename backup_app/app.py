@@ -2076,7 +2076,7 @@ def api_stop_job(job_id):
     if not my_job(job_id):
         return err("Job not found", 404)
     if not request_stop(job_id, _username()):
-        return err("This job is not running", 409)
+        return err("This backup is not running any more (it may have just finished)", 409)
     return jsonify({"ok": True})
 
 

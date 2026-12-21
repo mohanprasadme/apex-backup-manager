@@ -122,6 +122,8 @@ svg.ico { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-wi
 .btn-ghost:hover:not(:disabled) { background: #f1f5fb; }
 .btn-success { background: linear-gradient(135deg, #16a34a, #22c55e); color: #fff; }
 .btn-danger { background: linear-gradient(135deg, #dc2626, #ef4444); color: #fff; }
+.btn-stop { background: #fff; border-color: #fca5a5; color: #dc2626; }
+.btn-stop:disabled { opacity: .6; }
 .btn-block { width: 100%; padding: 12px; }
 .btn-sm { padding: 7px 11px; font-size: 13px; }
 .icon-btn { background: transparent; border: 0; color: var(--muted); cursor: pointer; padding: 6px; border-radius: 8px; display: inline-flex; }
