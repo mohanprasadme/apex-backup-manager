@@ -329,6 +329,7 @@ def init_db():
         cols = {r[1] for r in c.execute("PRAGMA table_info(jobs)")}
         for col, ddl in (("db_auth", "TEXT DEFAULT 'sql'"), ("db_names", "TEXT DEFAULT '[]'"),
                          ("server_path", "TEXT DEFAULT ''"),
+                         ("files_mode", "TEXT DEFAULT 'full'"),  # folder jobs: full | update | chain
                          ("owner_id", "INTEGER")):  # NULL = made by an administrator (before owners existed)
             if col not in cols:
                 c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
@@ -898,6 +899,178 @@ def apply_retention(dest, base, keep):
         shutil.rmtree(old, ignore_errors=True) if os.path.isdir(old) else os.remove(old)
 
 
+# ---- folder backup types
+FILES_MODES = ("full", "update", "chain")
+MTIME_SLACK = 2.0  # FAT/SMB timestamps are only accurate to 2 seconds
+
+
+def list_source(src):
+    """{relative path: (size, mtime)} of every file under src (or src itself if it is a file),
+    plus the list of empty folders. Unreadable entries are skipped."""
+    files, empty = {}, []
+    if os.path.isfile(src):
+        st = os.stat(src)
+        return {os.path.basename(src): (st.st_size, st.st_mtime)}, []
+    for root, dirs, names in os.walk(src):
+        stop_point()
+        rel_root = os.path.relpath(root, src)
+        if not dirs and not names and rel_root != ".":
+            empty.append(rel_root)
+        for fn in names:
+            full = os.path.join(root, fn)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            files[os.path.normpath(os.path.join(rel_root, fn))] = (st.st_size, st.st_mtime)
+    return files, empty
+
+
+def src_file(src, rel):
+    return src if os.path.isfile(src) else os.path.join(src, rel)
+
+
+def changed(a, b):
+    """True when (size, mtime) a and b describe different file contents."""
+    return b is None or a[0] != b[0] or abs(a[1] - b[1]) > MTIME_SLACK
+
+
+def copy_into(src, dst):
+    """Copy one file; a stopped or failed copy leaves nothing half-written at dst."""
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    part = dst + ".apexpart"
+    try:
+        copy_file_stoppable(src, part)
+        os.replace(part, dst)
+    except BaseException:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+        raise
+
+
+def files_update(src, out_root):
+    """Keep one copy at out_root, copying only new or modified files. Returns (copied, total, skipped)."""
+    files, empty = list_source(src)
+    copied = skipped = 0
+    for rel, meta in files.items():
+        stop_point()
+        dst = os.path.join(out_root, rel)
+        try:
+            st = os.stat(dst)
+            have = (st.st_size, st.st_mtime)
+        except OSError:
+            have = None
+        if not changed(meta, have):
+            continue
+        try:
+            copy_into(src_file(src, rel), dst)
+            copied += 1
+        except BackupStopped:
+            raise
+        except OSError:
+            skipped += 1
+    for rel in empty:
+        os.makedirs(os.path.join(out_root, rel), exist_ok=True)
+    return copied, len(files), skipped
+
+
+def write_set(src, rels, out, arc_root, compress, note=""):
+    """Write the given files as one backup copy: a .zip or a folder. Returns the files that were skipped."""
+    skipped = []
+    if compress:
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+            for rel in rels:
+                stop_point()
+                try:
+                    z.write(src_file(src, rel), os.path.join(arc_root, rel))
+                except (OSError, PermissionError):
+                    skipped.append(rel)
+            if note:
+                z.writestr("_apex_deleted_files.txt", note)
+    else:
+        os.makedirs(out, exist_ok=True)
+        for rel in rels:
+            try:
+                copy_into(src_file(src, rel), os.path.join(out, arc_root, rel))
+            except BackupStopped:
+                raise
+            except OSError:
+                skipped.append(rel)
+        if note:
+            with open(os.path.join(out, "_apex_deleted_files.txt"), "w", encoding="utf-8") as f:
+                f.write(note)
+    return skipped
+
+
+def files_chain(job, src, dest, base, stamp, partial):
+    """Full copy, then incremental copies holding only new/changed files; after `retention` incrementals
+    the next run starts a new full copy. The previous full+incrementals are kept until the new full exists,
+    older ones are removed. Returns (output, message)."""
+    state_path = os.path.join(dest, f"{base}.apex-chain.json")
+    try:
+        with open(state_path, encoding="utf-8") as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {"chains": [], "index": {}}
+    chains = state.get("chains") or []
+    cur = chains[-1] if chains else None
+    keep = int(job["retention"] or 0)
+    new_full = (not cur or not os.path.exists(os.path.join(dest, cur["full"]))
+                or (keep > 0 and len(cur["incr"]) >= keep))
+
+    files, _ = list_source(src)
+    old = {k: tuple(v) for k, v in (state.get("index") or {}).items()}
+    if new_full:
+        pick = sorted(files)
+        deleted = []
+    else:
+        pick = sorted(r for r, m in files.items() if changed(m, old.get(r)))
+        deleted = sorted(set(old) - set(files))
+        if not pick and not deleted:
+            return "", f"No new or modified files since the last backup ({len(files):,} files checked). Nothing to copy."
+
+    kind = "full" if new_full else "incr"
+    ext = ".zip" if job["compress"] else ""
+    label = f"{base}_{stamp}_{kind}"
+    out = os.path.join(dest, label + ext)
+    partial.append(out)
+    note = ("Files deleted from the source since the previous backup:\n" + "\n".join(deleted) + "\n") if deleted else ""
+    skipped = write_set(src, pick, out, os.path.basename(os.path.normpath(src)) or "root", job["compress"], note)
+    stop_point()
+
+    # remember what this copy holds; a file that could not be copied is retried next time
+    index = {r: list(m) for r, m in files.items()}
+    for r in skipped:
+        if r in old:
+            index[r] = list(old[r])
+        else:
+            index.pop(r, None)
+    if new_full:
+        chains.append({"full": label + ext, "incr": []})
+        for gone in chains[:-2]:  # keep the previous set as a fallback, drop older ones
+            for name in [gone["full"], *gone["incr"]]:
+                p = os.path.join(dest, name)
+                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else (os.path.exists(p) and os.remove(p))
+        chains = chains[-2:]
+    else:
+        cur["incr"].append(label + ext)
+    state = {"chains": chains, "index": index}
+    tmp = state_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, state_path)
+
+    extra = f" ({len(skipped)} file(s) skipped - locked/denied)" if skipped else ""
+    if new_full:
+        nxt = f"the next {keep} run(s) copy only new or modified files" if keep else "later runs copy only new or modified files"
+        return out, f"Full backup: {len(pick):,} files{extra}. {nxt[0].upper() + nxt[1:]}."
+    n = len(cur["incr"])
+    return out, (f"Incremental backup {n}{f' of {keep}' if keep else ''}: {len(pick):,} new or modified file(s) "
+                 f"of {len(files):,}{extra}" + (f"; {len(deleted)} deleted file(s) listed" if deleted else "") + ".")
+
+
 class AllDatabasesFailed(RuntimeError):
     """Every selected database failed; the message is already user-friendly."""
 
@@ -936,7 +1109,17 @@ def run_job(job_id, trigger="manual"):
             connect_share(src, job["source_user"], job["source_pass"])
             if not os.path.exists(src):
                 raise FileNotFoundError(f"Source path not found: {src}")
-            if job["compress"]:
+            mode = job.get("files_mode") or "full"
+            if mode == "update":
+                # one copy, updated in place: never delete it, even if the run is stopped
+                output = os.path.join(dest, base, os.path.basename(os.path.normpath(src)) or "root")
+                copied, total, skipped = files_update(src, output)
+                output = os.path.join(dest, base)
+                message = (f"Updated the copy: {copied:,} new or modified file(s) of {total:,}" +
+                           (f" ({skipped} file(s) skipped - locked/denied)" if skipped else ""))
+            elif mode == "chain":
+                output, message = files_chain(job, src, dest, base, stamp, partial)
+            elif job["compress"]:
                 output = os.path.join(dest, label + ".zip")
                 partial.append(output)
                 skipped = zip_dir(src, output, os.path.basename(os.path.normpath(src)) or "root")
@@ -986,12 +1169,15 @@ def run_job(job_id, trigger="manual"):
                 status = "failed"
                 message += "\n\nFailed:\n" + "\n".join(failures)
         stop_point()
-        size = dir_size(output)
-        apply_retention(dest, base, job["retention"])
+        size = dir_size(output) if output else 0
+        if job["job_type"] == "database" or (job.get("files_mode") or "full") == "full":
+            apply_retention(dest, base, job["retention"])
     except Exception as exc:  # noqa: BLE001
         if isinstance(exc, BackupStopped) or stopping():  # a killed tool can also surface as an error
             status, output, size, db_files = "stopped", "", 0, {}
-            message = f"Stopped by {req['by'] or 'a user'} before it finished. The partial backup was removed."
+            message = f"Stopped by {req['by'] or 'a user'} before it finished. " + (
+                "Files copied so far are kept in the backup copy." if job["job_type"] == "files"
+                and job.get("files_mode") == "update" else "The partial backup was removed.")
             for p in partial:
                 try:
                     shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else os.remove(p)
@@ -1064,7 +1250,7 @@ def err(msg, code=400):
 
 
 JOB_FIELDS = ["name", "description", "job_type", "source_path", "source_user", "dest_path", "dest_user",
-              "db_type", "db_host", "db_port", "db_user", "db_name", "db_auth", "server_path", "export_format", "compress", "retention", "enabled"]
+              "db_type", "db_host", "db_port", "db_user", "db_name", "db_auth", "server_path", "export_format", "compress", "retention", "enabled", "files_mode"]
 SECRET_FIELDS = ["source_pass", "dest_pass", "db_pass"]
 
 
@@ -1075,6 +1261,8 @@ def validate_job(p):
         return "Choose a backup type"
     if not (p.get("dest_path") or "").strip():
         return "Destination path is required"
+    if (p.get("files_mode") or "full") not in FILES_MODES:
+        return "Choose a backup type"
     if p["job_type"] == "files" and not (p.get("source_path") or "").strip():
         return "Source folder / network path is required"
     if p["job_type"] == "database":
@@ -1102,6 +1290,7 @@ def save_job(payload, job_id=None):
     values["compress"] = 1 if payload.get("compress", True) else 0
     values["enabled"] = 1 if payload.get("enabled", True) else 0
     values["retention"] = int(payload.get("retention") or 0)
+    values["files_mode"] = payload.get("files_mode") or "full"
     values["db_port"] = int(payload["db_port"]) if payload.get("db_port") else None
     values["db_tables"] = "[]"
     values["db_names"] = json.dumps(payload.get("db_names") or [])

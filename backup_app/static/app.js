@@ -482,7 +482,8 @@
         ${j.next_run ? `<span class="meta-chip">${icon("clock")}Next ${rel(j.next_run)}</span>` : ""}
         ${j.last_run_at ? `<span class="meta-chip">${icon("activity")}Last ${rel(j.last_run_at)}</span>` : ""}
         ${isDb ? `<span class="meta-chip">${icon("file")}${j.db_type === "mssql" ? "Full .BAK" : j.db_type === "postgres" && j.export_format === "plain" ? "Plain .SQL" : "Full dump"}</span>` : ""}
-        ${j.compress ? `<span class="meta-chip">${icon("archive")}ZIP</span>` : ""}
+        ${!isDb ? `<span class="meta-chip">${icon("layers")}${FILES_MODES[j.files_mode || "full"][1]}</span>` : ""}
+        ${j.compress && !(!isDb && j.files_mode === "update") ? `<span class="meta-chip">${icon("archive")}ZIP</span>` : ""}
       </div>
       <div class="job-actions">
         ${runOrStop(j, "Run now", "btn-success")}
@@ -547,7 +548,7 @@
     return {
       name: "", description: "", job_type: "", source_path: "", source_user: "", source_pass: "",
       dest_path: "", dest_user: "", dest_pass: "", db_type: "", db_host: "", db_port: "", db_user: "", db_pass: "", db_auth: "sql",
-      db_name: "", db_names: [], server_path: "", export_format: "csv", compress: true, retention: 7, enabled: true,
+      db_name: "", db_names: [], server_path: "", export_format: "csv", compress: true, retention: 7, enabled: true, files_mode: "full",
       schedule: { type: "daily", time: "02:00", every: 6, unit: "hours", days: ["mon", "wed", "fri"], day: 1, run_at: local },
     };
   }
@@ -714,22 +715,41 @@
       <div class="hint" style="margin-top:-8px">Only needed when the network path requires a different login than the current Windows user.</div></details>`;
   }
 
+  const FILES_MODES = {
+    full: ["Create a full backup each time and copy all files", "Full copy"],
+    update: ["Incremental backup by updating only new or modified files", "Update new/changed"],
+    chain: ["Keep a full backup and several incremental copies", "Full + incrementals"],
+  };
+
   function stepDest() {
-    const d = W.data;
-    return `<h2>Destination</h2><p class="muted">Choose where backup copies will be written. Each run creates a timestamped backup.</p>
+    const d = W.data, files = d.job_type === "files", mode = files ? (d.files_mode || "full") : "full";
+    const dir = (d.dest_path || "<destination>").replace(/[\\/]$/, ""), base = (d.name || "job").replace(/[^\w-]+/g, "_"), zip = d.compress ? ".zip" : "";
+    return `<h2>Destination</h2><p class="muted">Choose where backup copies will be written${mode === "update" ? "." : ". Each run creates a timestamped backup."}</p>
       <div class="field"><label class="lbl">Destination Folder or Network Path <span class="req">*</span></label>
         <div class="input-group"><input class="input" data-bind="dest_path" value="${val("dest_path")}" placeholder="E:\\Backups  or  \\\\nas01\\backups">
         <button class="btn btn-ghost" data-action="browse" data-target="dest_path">${icon("folder")} Browse</button></div>
         <div class="hint">The folder is created automatically if it doesn't exist.</div></div>
       ${netCreds("dest")}
+      ${files ? `<div class="field"><label class="lbl">Backup type</label>
+        <div class="mode-list">${Object.entries(FILES_MODES).map(([k, [l]]) =>
+          `<button type="button" class="pill-btn ${mode === k ? "active" : ""}" data-action="setFilesMode" data-val="${k}">${esc(l)}</button>`).join("")}</div>
+        <div class="hint">${{
+          full: "Every run makes a complete new copy. Simple to restore; uses the most space.",
+          update: "Keeps one copy and each run copies only files that are new or changed since the last run. Files deleted from the source stay in the copy.",
+          chain: "The first run makes a full copy; the next runs make small copies holding only new or changed files. After the number of copies below, a new full copy starts. To restore, use the full copy, then each incremental copy in date order.",
+        }[mode]}</div></div>` : ""}
       <div class="grid-2">
-        <div class="switch-row"><div><b>Compress to ZIP</b><span class="small muted">Saves space, single file per run</span></div>
-          <label class="switch"><input type="checkbox" data-bind="compress" ${d.compress ? "checked" : ""}><span class="slider"></span></label></div>
-        <div class="switch-row"><div><b>Keep last backups</b><span class="small muted">0 = keep everything</span></div>
-          <input class="input" type="number" min="0" style="width:90px" data-bind="retention" value="${val("retention")}"></div>
+        ${mode === "update" ? `<div class="switch-row"><div><b>Compress to ZIP</b><span class="small muted">Not used: the copy is updated in place</span></div>
+          <label class="switch"><input type="checkbox" disabled><span class="slider"></span></label></div>`
+        : `<div class="switch-row"><div><b>Compress to ZIP</b><span class="small muted">Saves space, single file per run</span></div>
+          <label class="switch"><input type="checkbox" data-bind="compress" ${d.compress ? "checked" : ""}><span class="slider"></span></label></div>`}
+        ${mode === "update" ? "" : `<div class="switch-row"><div><b>${files ? "Number of copies" : "Keep last backups"}</b><span class="small muted">${
+          mode === "chain" ? "Incremental copies before a new full copy (0 = never)" : files ? "Full copies to keep (0 = keep all)" : "0 = keep everything"}</span></div>
+          <input class="input" type="number" min="0" style="width:90px" data-bind="retention" value="${val("retention")}"></div>`}
       </div>
       <div class="sched-preview" style="margin-top:22px">${icon("archive")}
-        <div class="small">Output example: <code>${esc((d.dest_path || "<destination>").replace(/[\\/]$/, ""))}\\${esc((d.name || "job").replace(/[^\w-]+/g, "_"))}_YYYYMMDD_HHMMSS${d.compress ? ".zip" : ""}</code></div></div>`;
+        <div class="small">Output example: <code>${esc(dir)}\\${esc(base)}${mode === "update" ? "\\…" : mode === "chain" ? `_YYYYMMDD_HHMMSS_full${zip}` : `_YYYYMMDD_HHMMSS${zip}`}</code>${
+          mode === "chain" ? `, then <code>${esc(base)}_YYYYMMDD_HHMMSS_incr${zip}</code>` : ""}</div></div>`;
   }
 
   function stepSchedule() {
@@ -761,7 +781,11 @@
         ${rv("Job name", d.name)}${rv("Type", d.job_type === "files" ? "Folder / Network path" : "Database tables")}
         ${rv("Source", src)}${rv("Destination", d.dest_path)}
         ${d.job_type === "database" ? rv("Databases", `${d.db_names.length} — ${d.db_names.slice(0, 6).join(", ")}${d.db_names.length > 6 ? "…" : ""}`) + rv("Backup format", d.db_type === "mssql" ? "Full .bak (copy-only) in ZIP" : d.db_type === "postgres" ? (d.export_format === "plain" ? "pg_dump plain SQL (.sql)" : "pg_dump compressed (.backup)") : "mysqldump full backup") : ""}
-        ${rv("Compression", d.compress ? "ZIP" : "None")}${rv("Retention", Number(d.retention) ? `Keep last ${d.retention}` : "Keep all")}
+        ${d.job_type === "files" ? rv("Backup type", FILES_MODES[d.files_mode || "full"][0]) : ""}
+        ${d.job_type === "files" && d.files_mode === "update" ? rv("Copies", "One copy, updated each run")
+          : rv("Compression", d.compress ? "ZIP" : "None") + (d.job_type === "files" && d.files_mode === "chain"
+            ? rv("Number of copies", Number(d.retention) ? `${d.retention} incremental copies, then a new full copy` : "Incremental copies only, no new full copy")
+            : rv("Retention", Number(d.retention) ? `Keep last ${d.retention}` : "Keep all"))}
       </div>`;
   }
 
@@ -931,6 +955,7 @@
       case "prevStep": W.step--; return renderWizard();
       case "saveJob": return saveJob();
       case "setType": d.job_type = el.dataset.val; return renderWizard();
+      case "setFilesMode": d.files_mode = el.dataset.val; return renderWizard();
       case "setEngine": {
         const k = el.dataset.val;
         if (d.db_type !== k) {
