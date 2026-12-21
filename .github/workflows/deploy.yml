@@ -23,6 +23,10 @@ jobs:
   deploy:
     runs-on: [self-hosted, windows, apex-server]
     timeout-minutes: 45
+    env:
+      # A new Windows PC blocks .ps1 scripts (including setup-python's own). Allow them for this job's
+      # processes only; the PC's own execution policy is left as it is.
+      PSExecutionPolicyPreference: Bypass
     defaults:
       run:
         shell: powershell
