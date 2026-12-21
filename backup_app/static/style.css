@@ -122,6 +122,8 @@ svg.ico { width: 18px; height: 18px; stroke: currentColor; fill: none; stroke-wi
 .btn-ghost:hover:not(:disabled) { background: #f1f5fb; }
 .btn-success { background: linear-gradient(135deg, #16a34a, #22c55e); color: #fff; }
 .btn-danger { background: linear-gradient(135deg, #dc2626, #ef4444); color: #fff; }
+.btn-stop { background: #fff; border-color: #fca5a5; color: #dc2626; }
+.btn-stop:disabled { opacity: .6; }
 .btn-block { width: 100%; padding: 12px; }
 .btn-sm { padding: 7px 11px; font-size: 13px; }
 .icon-btn { background: transparent; border: 0; color: var(--muted); cursor: pointer; padding: 6px; border-radius: 8px; display: inline-flex; }
@@ -238,6 +240,7 @@ label.lbl .req { color: var(--red); }
 .badge.running { background: #e0f2fe; color: #0369a1; }
 .badge.idle { background: #eef2f8; color: var(--muted); }
 .badge.disabled { background: #fef3c7; color: #b45309; }
+.badge.stopped { background: #e2e8f0; color: #475569; }
 .spinner { width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
