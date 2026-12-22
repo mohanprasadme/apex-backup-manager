@@ -679,7 +679,10 @@
         ${d.db_type === "mssql" ? `<div class="field" style="margin-top:18px"><label class="lbl">Server backup folder <span class="muted" style="font-weight:400">(on the SQL Server machine — optional)</span></label>
           <input class="input" data-bind="server_path" value="${val("server_path")}" placeholder="${esc(W.server?.backup_path || "SQL Server default backup folder")}">
           <div class="hint">SQL Server writes each .bak here first; Apex then copies it to your destination and removes the server copy.
-            Leave blank to use the server default. For databases larger than 2 GB on a remote server, enter a share both machines can reach, e.g. <code>\\\\fileserver\\sqlbackups</code>.</div></div>` : ""}
+            Leave blank to use the server default. For databases larger than 2 GB on a remote server, enter a share both machines can reach, e.g. <code>\\\\fileserver\\sqlbackups</code>.</div></div>
+          ${netCreds("source", "Network login for the SQL Server backup folder (recommended for big databases)",
+            "A domain account that can open the backup folder above, or the server's drive share (for example <code>\\\\" + esc(d.db_host.split(/[\\,]/)[0] || "sqlserver") + "\\D$</code>, which needs an administrator of that server). " +
+            "With it Apex copies the .bak over the network at full speed; without it, big backups crawl through the SQL connection.")}` : ""}
         ${d.db_type === "postgres" ? `<div class="field" style="margin-top:18px"><label class="lbl">Backup file format</label>
           <div class="pills">
             <button class="pill-btn ${d.export_format !== "plain" ? "active" : ""}" data-action="setPgFormat" data-val="custom">${icon("archive")} Compressed (.backup)</button>
@@ -705,14 +708,15 @@
     return `<b>Full ${tool} backup</b> of each selected database (${d.db_type === "postgres" ? (d.export_format === "plain" ? "plain .sql file, restore with psql" : ".backup file, restore with pg_restore") : ".sql file"}), packed into <b>one ZIP</b> per run.`;
   }
 
-  function netCreds(prefix) {
+  function netCreds(prefix, title = "Network share credentials (optional)",
+                    hint = "Only needed when the network path requires a different login than the current Windows user.") {
     const has = W.data[`${prefix}_user`];
-    return `<details class="adv" ${has ? "open" : ""}><summary>${icon("lock")} Network share credentials (optional)</summary>
+    return `<details class="adv" ${has ? "open" : ""}><summary>${icon("lock")} ${title}</summary>
       <div class="grid-2">
         <div class="field"><label class="lbl">Username</label><input class="input" data-bind="${prefix}_user" value="${val(prefix + "_user")}" placeholder="DOMAIN\\user" autocomplete="off"></div>
         <div class="field"><label class="lbl">Password</label><input class="input" type="password" data-bind="${prefix}_pass" placeholder="${pwPh(prefix + "_pass")}" autocomplete="new-password"></div>
       </div>
-      <div class="hint" style="margin-top:-8px">Only needed when the network path requires a different login than the current Windows user.</div></details>`;
+      <div class="hint" style="margin-top:-8px">${hint}</div></details>`;
   }
 
   const FILES_MODES = {
@@ -842,7 +846,8 @@
     }
     const d = { ...W.data };
     if (d.job_type === "files") Object.assign(d, { db_auth: "sql", db_type: "", db_host: "", db_port: "", db_user: "", db_pass: "", db_name: "", db_names: [], server_path: "" });
-    else Object.assign(d, { source_path: "", source_user: "", source_pass: "" });
+    else Object.assign(d, d.db_type === "mssql" ? { source_path: "" }  // source_user/pass = login for the SQL backup folder
+      : { source_path: "", source_user: "", source_pass: "" });
     try {
       const j = await api(W.editId ? `/api/jobs/${W.editId}` : "/api/jobs", { method: W.editId ? "PUT" : "POST", body: d });
       toast(`Job “${j.name}” ${W.editId ? "updated" : "created"}${j.next_run ? ` · next run ${rel(j.next_run)}` : ""}`, "success");

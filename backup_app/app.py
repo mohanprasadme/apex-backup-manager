@@ -707,6 +707,10 @@ def mssql_full_backups(job, names, work, stamp):
     conn.autocommit = True  # BACKUP cannot run inside a transaction
     results, failures = [], []
     share_ok = True
+    # optional login for the SQL Server's backup folder (admin share or UNC); stored in the job's
+    # source_user / source_pass, which database jobs don't otherwise use
+    share_user, share_pass = (job.get("source_user") or "").strip(), job.get("source_pass") or ""
+    share_note = ""
     try:
         info = mssql_server_info(conn)
         server_dir = (job.get("server_path") or "").strip() or (info["backup_path"] or "")
@@ -749,13 +753,20 @@ def mssql_full_backups(job, names, work, stamp):
                 method = None
                 for cand in candidates:
                     try:
+                        if share_user and cand.startswith("\\\\"):
+                            connect_share(cand, share_user, share_pass)
                         if os.path.exists(cand):
+                            t0 = time.time()
                             copy_file_stoppable(cand, local_file)
                             os.remove(cand)
-                            method = "copied from server"
+                            mbps = os.path.getsize(local_file) / 1048576 / max(time.time() - t0, 0.001)
+                            method = f"copied from server over the network ({mbps:,.0f} MB/s)"
                             break
-                    except OSError:
-                        pass
+                        share_note = f"could not open {cand}"
+                    except BackupStopped:
+                        raise
+                    except (OSError, RuntimeError) as e:
+                        share_note = str(e).strip().splitlines()[0][:200]
                 if not method:
                     if candidates and not server_file.startswith("\\\\") and not is_local_host(host):
                         share_ok = False  # admin share unreachable; don't retry for other databases
@@ -772,7 +783,10 @@ def mssql_full_backups(job, names, work, stamp):
                             f"Backup was created on the server at {server_file} but could not be copied here "
                             f"({e}). For backups over 2 GB, set 'Server backup folder' to a network share "
                             f"(\\\\server\\share) that both machines can reach.") from e
-                    method = "transferred over SQL connection"
+                    method = ("transferred over the SQL connection (slow" +
+                              (f": {share_note}" if share_note else "") +
+                              ("" if share_user else ". Fill in 'Network login for the SQL Server backup folder' "
+                                                     "in the job to copy at network speed") + ")")
                     try:
                         cur.execute("EXEC master.sys.xp_delete_file 0, ?", server_file)
                         while cur.nextset():
