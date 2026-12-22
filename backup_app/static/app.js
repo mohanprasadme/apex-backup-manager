@@ -460,7 +460,7 @@
   function jobCard(j) {
     const isDb = j.job_type === "database";
     const src = isDb
-      ? `${ENGINES[j.db_type]?.label || j.db_type} · ${esc(j.db_host)}${j.db_port ? ":" + j.db_port : ""}<br><span class="muted">${j.db_names.length} database(s): ${esc(j.db_names.join(", "))}</span>`
+      ? `${ENGINES[j.db_type]?.label || j.db_type} · ${esc(j.db_host)}${j.db_port ? ":" + j.db_port : ""}<br><span class="muted">${j.db_names.length ? `${j.db_names.length} database(s): ${esc(j.db_names.join(", "))}` : "No databases"}${j.agent_jobs && SERVER_JOBS[j.db_type] ? ` + all ${SERVER_JOBS[j.db_type].title}` : ""}</span>`
       : esc(j.source_path);
     const status = j.stopping ? "stopping" : j.running ? "running" : !j.enabled ? "disabled" : j.last_status;
     return `<div class="card job-card ${j.enabled ? "" : "off"}">
@@ -481,8 +481,9 @@
         <span class="meta-chip">${icon("calendar")}${esc(schedText(j.schedule))}</span>
         ${j.next_run ? `<span class="meta-chip">${icon("clock")}Next ${rel(j.next_run)}</span>` : ""}
         ${j.last_run_at ? `<span class="meta-chip">${icon("activity")}Last ${rel(j.last_run_at)}</span>` : ""}
-        ${isDb ? `<span class="meta-chip">${icon("file")}${j.db_type === "mssql" ? "Full .BAK" : j.db_type === "postgres" && j.export_format === "plain" ? "Plain .SQL" : "Full dump"}</span>` : ""}
+        ${isDb && j.db_names.length ? `<span class="meta-chip">${icon("file")}${j.db_type === "mssql" ? "Full .BAK" : j.db_type === "postgres" && j.export_format === "plain" ? "Plain .SQL" : "Full dump"}</span>` : ""}
         ${!isDb ? `<span class="meta-chip">${icon("layers")}${FILES_MODES[j.files_mode || "full"][1]}</span>` : ""}
+        ${isDb && j.agent_jobs && SERVER_JOBS[j.db_type] ? `<span class="meta-chip">${icon("calendar")}${j.db_type === "mssql" ? "Agent jobs" : "Events"}</span>` : ""}
         ${j.compress && !(!isDb && j.files_mode === "update") ? `<span class="meta-chip">${icon("archive")}ZIP</span>` : ""}
       </div>
       <div class="job-actions">
@@ -548,7 +549,7 @@
     return {
       name: "", description: "", job_type: "", source_path: "", source_user: "", source_pass: "",
       dest_path: "", dest_user: "", dest_pass: "", db_type: "", db_host: "", db_port: "", db_user: "", db_pass: "", db_auth: "sql",
-      db_name: "", db_names: [], server_path: "", export_format: "csv", compress: true, retention: 7, enabled: true, files_mode: "full",
+      db_name: "", db_names: [], server_path: "", export_format: "csv", compress: true, retention: 7, enabled: true, files_mode: "full", agent_jobs: false,
       schedule: { type: "daily", time: "02:00", every: 6, unit: "hours", days: ["mon", "wed", "fri"], day: 1, run_at: local },
     };
   }
@@ -658,7 +659,7 @@
         <button class="btn btn-primary" data-action="dbConnect" ${W.loading ? "disabled" : ""}>${W.loading ? '<span class="spinner"></span> Connecting...' : icon("plug") + " Connect"}</button>
         ${W.connStatus ? `<div class="conn-status ${W.connStatus.ok ? "ok" : "bad"}">${icon(W.connStatus.ok ? "checkCircle" : "xCircle")}<span>${esc(W.connStatus.msg)}</span></div>` : ""}
       </div>` : ""}
-      ${W.databases.length ? `<div style="margin-top:20px">
+      ${W.databases.length || d.agent_jobs ? `<div style="margin-top:20px">
         <label class="lbl">Databases to back up <span class="req">*</span>
           <span class="muted" style="font-weight:400">(${d.db_names.length} selected${selMb ? ` · ~${fmtMb(selMb)}` : ""})</span></label>
         <div class="tables-box">
@@ -676,6 +677,10 @@
               : `<div class="empty small">No databases found</div>`}
           </div>
         </div>
+        ${SERVER_JOBS[d.db_type] ? `<div class="switch-row" style="margin-top:18px">
+          <div><b>${icon("calendar")} Also back up all ${SERVER_JOBS[d.db_type].title}</b>
+            <span class="small muted">${SERVER_JOBS[d.db_type].hint} To back up only the jobs, leave every database unticked.</span></div>
+          <label class="switch"><input type="checkbox" data-bind="agent_jobs" ${d.agent_jobs ? "checked" : ""}><span class="slider"></span></label></div>` : ""}
         ${d.db_type === "mssql" ? `<div class="field" style="margin-top:18px"><label class="lbl">Server backup folder <span class="muted" style="font-weight:400">(on the SQL Server machine — optional)</span></label>
           <input class="input" data-bind="server_path" value="${val("server_path")}" placeholder="${esc(W.server?.backup_path || "SQL Server default backup folder")}">
           <div class="hint">SQL Server writes each .bak here first; Apex then copies it to your destination and removes the server copy.
@@ -718,6 +723,13 @@
       </div>
       <div class="hint" style="margin-top:-8px">${hint}</div></details>`;
   }
+
+  const SERVER_JOBS = {
+    mssql: { title: "SQL Server Agent jobs", folder: "SQL_Agent_Jobs",
+      hint: "Each run saves every job under SQL Server Agent → Jobs as a .sql script (steps, schedules, owner, alerts), one file per job plus one file with all of them. Jobs you add later are included automatically. Restore a job by opening its file in SSMS and pressing F5." },
+    mysql: { title: "MySQL scheduled events", folder: "MySQL_Events",
+      hint: "Each run saves every scheduled EVENT on the server as a .sql script, one file per event plus one file with all of them. Events you add later are included automatically. Restore with the mysql client or MySQL Workbench." },
+  };
 
   const FILES_MODES = {
     full: ["Create a full backup each time and copy all files", "Full copy"],
@@ -785,6 +797,7 @@
         ${rv("Job name", d.name)}${rv("Type", d.job_type === "files" ? "Folder / Network path" : "Database tables")}
         ${rv("Source", src)}${rv("Destination", d.dest_path)}
         ${d.job_type === "database" ? rv("Databases", `${d.db_names.length} — ${d.db_names.slice(0, 6).join(", ")}${d.db_names.length > 6 ? "…" : ""}`) + rv("Backup format", d.db_type === "mssql" ? "Full .bak (copy-only) in ZIP" : d.db_type === "postgres" ? (d.export_format === "plain" ? "pg_dump plain SQL (.sql)" : "pg_dump compressed (.backup)") : "mysqldump full backup") : ""}
+        ${d.job_type === "database" && d.agent_jobs && SERVER_JOBS[d.db_type] ? rv(SERVER_JOBS[d.db_type].title, `All of them, new ones included automatically (folder ${SERVER_JOBS[d.db_type].folder})`) : ""}
         ${d.job_type === "files" ? rv("Backup type", FILES_MODES[d.files_mode || "full"][0]) : ""}
         ${d.job_type === "files" && d.files_mode === "update" ? rv("Copies", "One copy, updated each run")
           : rv("Compression", d.compress ? "ZIP" : "None") + (d.job_type === "files" && d.files_mode === "chain"
@@ -805,7 +818,8 @@
         if (!d.db_type) return "Please choose a database engine";
         if (!d.db_host.trim()) return "Please enter the database server IP address";
         if (d.db_type === "mssql" && d.db_auth !== "windows" && !d.db_user.trim()) return "Please enter the SQL Server login name";
-        if (!d.db_names.length) return "Connect and select at least one database";
+        if (!d.db_names.length && !(d.agent_jobs && SERVER_JOBS[d.db_type]))
+          return "Connect and select at least one database" + (SERVER_JOBS[d.db_type] ? `, or turn on “Also back up all ${SERVER_JOBS[d.db_type].title}”` : "");
       }
     }
     if (i === 2 && !d.dest_path.trim()) return "Please choose a destination path";
@@ -845,7 +859,7 @@
       if (p) { W.step = i; renderWizard(); return toast(p, "error"); }
     }
     const d = { ...W.data };
-    if (d.job_type === "files") Object.assign(d, { db_auth: "sql", db_type: "", db_host: "", db_port: "", db_user: "", db_pass: "", db_name: "", db_names: [], server_path: "" });
+    if (d.job_type === "files") Object.assign(d, { db_auth: "sql", db_type: "", db_host: "", db_port: "", db_user: "", db_pass: "", db_name: "", db_names: [], server_path: "", agent_jobs: false });
     else Object.assign(d, d.db_type === "mssql" ? { source_path: "" }  // source_user/pass = login for the SQL backup folder
       : { source_path: "", source_user: "", source_pass: "" });
     try {

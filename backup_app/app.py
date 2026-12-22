@@ -330,6 +330,7 @@ def init_db():
         for col, ddl in (("db_auth", "TEXT DEFAULT 'sql'"), ("db_names", "TEXT DEFAULT '[]'"),
                          ("server_path", "TEXT DEFAULT ''"),
                          ("files_mode", "TEXT DEFAULT 'full'"),  # folder jobs: full | update | chain
+                         ("agent_jobs", "INTEGER DEFAULT 0"),  # also script SQL Agent jobs / MySQL events
                          ("owner_id", "INTEGER")):  # NULL = made by an administrator (before owners existed)
             if col not in cols:
                 c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
@@ -864,6 +865,212 @@ def dump_full_backups(job, names, work):
 
 
 # --------------------------------------------------------------------------- #
+#  Scheduled jobs on the database server (SQL Server Agent jobs, MySQL events)
+# --------------------------------------------------------------------------- #
+JOBS_FOLDER = {"mssql": "SQL_Agent_Jobs", "mysql": "MySQL_Events"}
+JOBS_LABEL = {"mssql": "SQL Agent jobs", "mysql": "MySQL scheduled events"}
+
+
+def tsql_str(v):
+    return "NULL" if v is None else "N'" + str(v).replace("'", "''") + "'"
+
+
+def _rows(cur, sql, *args):
+    cur.execute(sql, *args)
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def mssql_job_scripts(conn):
+    """Every SQL Server Agent job as a T-SQL script that re-creates it (like SSMS 'Script Job as CREATE')."""
+    cur = conn.cursor()
+    jobs = _rows(cur, """
+        SELECT j.job_id, j.name, j.enabled, j.description, j.start_step_id,
+               j.notify_level_eventlog, j.notify_level_email, j.notify_level_netsend, j.notify_level_page,
+               j.delete_level, c.name AS category, SUSER_SNAME(j.owner_sid) AS owner,
+               oe.name AS op_email, op.name AS op_page, ons.name AS op_netsend
+        FROM msdb.dbo.sysjobs j
+        LEFT JOIN msdb.dbo.syscategories c ON c.category_id = j.category_id
+        LEFT JOIN msdb.dbo.sysoperators oe ON oe.id = j.notify_email_operator_id
+        LEFT JOIN msdb.dbo.sysoperators op ON op.id = j.notify_page_operator_id
+        LEFT JOIN msdb.dbo.sysoperators ons ON ons.id = j.notify_netsend_operator_id
+        ORDER BY j.name""")
+    steps = _rows(cur, """
+        SELECT s.job_id, s.step_id, s.step_name, s.subsystem, s.command, s.additional_parameters,
+               s.cmdexec_success_code, s.on_success_action, s.on_success_step_id, s.on_fail_action,
+               s.on_fail_step_id, s.server, s.database_name, s.database_user_name, s.retry_attempts,
+               s.retry_interval, s.os_run_priority, s.output_file_name, s.flags, p.name AS proxy
+        FROM msdb.dbo.sysjobsteps s LEFT JOIN msdb.dbo.sysproxies p ON p.proxy_id = s.proxy_id
+        ORDER BY s.job_id, s.step_id""")
+    scheds = _rows(cur, """
+        SELECT js.job_id, sc.name, sc.enabled, sc.freq_type, sc.freq_interval, sc.freq_subday_type,
+               sc.freq_subday_interval, sc.freq_relative_interval, sc.freq_recurrence_factor,
+               sc.active_start_date, sc.active_end_date, sc.active_start_time, sc.active_end_time
+        FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules sc ON sc.schedule_id = js.schedule_id
+        ORDER BY js.job_id, sc.name""")
+    servers = _rows(cur, """
+        SELECT js.job_id, CASE WHEN js.server_id = 0 THEN N'(local)' ELSE s.srvname END AS server_name
+        FROM msdb.dbo.sysjobservers js LEFT JOIN master.dbo.sysservers s ON s.srvid = js.server_id""")
+    by = lambda rows: {k: [r for r in rows if r["job_id"] == k] for k in {r["job_id"] for r in rows}}  # noqa: E731
+    steps, scheds, servers = by(steps), by(scheds), by(servers)
+    cur.execute("SELECT @@SERVERNAME")
+    server = cur.fetchone()[0]
+
+    def params(pairs):
+        return ", \n\t\t".join(f"@{k}={v}" for k, v in pairs if v is not None)
+
+    out = []
+    for j in jobs:
+        jid, name = j["job_id"], j["name"]
+        cat = j["category"] or "[Uncategorized (Local)]"
+        lines = [
+            f"/* SQL Server Agent job: {name}",
+            f"   Server: {server} - scripted by Apex Backup Manager on {dt.datetime.now():%Y-%m-%d %H:%M}",
+            "   To restore: open in SSMS connected to the server and run (F5).",
+            "   If a job with this name already exists, delete it first (or rename it). */",
+            "USE [msdb]",
+            "GO",
+            "BEGIN TRANSACTION",
+            "DECLARE @ReturnCode INT",
+            "SELECT @ReturnCode = 0",
+            f"IF NOT EXISTS (SELECT name FROM msdb.dbo.syscategories WHERE name={tsql_str(cat)} AND category_class=1)",
+            "BEGIN",
+            f"EXEC @ReturnCode = msdb.dbo.sp_add_category @class=N'JOB', @type=N'LOCAL', @name={tsql_str(cat)}",
+            "IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback",
+            "END",
+            "",
+            "DECLARE @jobId BINARY(16)",
+            "EXEC @ReturnCode = msdb.dbo.sp_add_job " + params([
+                ("job_name", tsql_str(name)), ("enabled", int(j["enabled"])),
+                ("notify_level_eventlog", j["notify_level_eventlog"]), ("notify_level_email", j["notify_level_email"]),
+                ("notify_level_netsend", j["notify_level_netsend"]), ("notify_level_page", j["notify_level_page"]),
+                ("delete_level", j["delete_level"]), ("description", tsql_str(j["description"] or "")),
+                ("category_name", tsql_str(cat)), ("owner_login_name", tsql_str(j["owner"]) if j["owner"] else None),
+                ("notify_email_operator_name", tsql_str(j["op_email"]) if j["op_email"] else None),
+                ("notify_page_operator_name", tsql_str(j["op_page"]) if j["op_page"] else None),
+                ("notify_netsend_operator_name", tsql_str(j["op_netsend"]) if j["op_netsend"] else None),
+                ("job_id", "@jobId OUTPUT")]),
+            "IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback",
+        ]
+        for st in steps.get(jid, []):
+            lines += [
+                f"/* Step [{st['step_name']}] */",
+                "EXEC @ReturnCode = msdb.dbo.sp_add_jobstep @job_id=@jobId, " + params([
+                    ("step_name", tsql_str(st["step_name"])), ("step_id", st["step_id"]),
+                    ("cmdexec_success_code", st["cmdexec_success_code"]),
+                    ("on_success_action", st["on_success_action"]), ("on_success_step_id", st["on_success_step_id"]),
+                    ("on_fail_action", st["on_fail_action"]), ("on_fail_step_id", st["on_fail_step_id"]),
+                    ("retry_attempts", st["retry_attempts"]), ("retry_interval", st["retry_interval"]),
+                    ("os_run_priority", st["os_run_priority"]), ("subsystem", tsql_str(st["subsystem"])),
+                    ("command", tsql_str(st["command"] or "")),
+                    ("additional_parameters", tsql_str(st["additional_parameters"]) if st["additional_parameters"] else None),
+                    ("server", tsql_str(st["server"]) if st["server"] else None),
+                    ("database_name", tsql_str(st["database_name"]) if st["database_name"] else None),
+                    ("database_user_name", tsql_str(st["database_user_name"]) if st["database_user_name"] else None),
+                    ("output_file_name", tsql_str(st["output_file_name"]) if st["output_file_name"] else None),
+                    ("flags", st["flags"]), ("proxy_name", tsql_str(st["proxy"]) if st["proxy"] else None)]),
+                "IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback",
+            ]
+        lines += [f"EXEC @ReturnCode = msdb.dbo.sp_update_job @job_id = @jobId, @start_step_id = {j['start_step_id']}",
+                  "IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback"]
+        for sc in scheds.get(jid, []):
+            lines += [
+                "EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id=@jobId, " + params([
+                    ("name", tsql_str(sc["name"])), ("enabled", int(sc["enabled"])),
+                    ("freq_type", sc["freq_type"]), ("freq_interval", sc["freq_interval"]),
+                    ("freq_subday_type", sc["freq_subday_type"]), ("freq_subday_interval", sc["freq_subday_interval"]),
+                    ("freq_relative_interval", sc["freq_relative_interval"]),
+                    ("freq_recurrence_factor", sc["freq_recurrence_factor"]),
+                    ("active_start_date", sc["active_start_date"]), ("active_end_date", sc["active_end_date"]),
+                    ("active_start_time", sc["active_start_time"]), ("active_end_time", sc["active_end_time"])]),
+                "IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback",
+            ]
+        for sv in servers.get(jid, []) or [{"server_name": "(local)"}]:
+            lines += [f"EXEC @ReturnCode = msdb.dbo.sp_add_jobserver @job_id = @jobId, @server_name = {tsql_str(sv['server_name'] or '(local)')}",
+                      "IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback"]
+        lines += ["COMMIT TRANSACTION", "GOTO EndSave", "QuitWithRollback:",
+                  "    IF (@@TRANCOUNT > 0) ROLLBACK TRANSACTION", "EndSave:", "GO", ""]
+        out.append((name, "\r\n".join(lines)))
+    return out
+
+
+def mysql_event_scripts(conn):
+    """Every scheduled EVENT on the MySQL server, as re-runnable SQL (drop + create)."""
+    cur = conn.cursor()
+    cur.execute("SELECT EVENT_SCHEMA, EVENT_NAME FROM information_schema.EVENTS ORDER BY EVENT_SCHEMA, EVENT_NAME")
+    events = list(cur.fetchall())
+    cur.execute("SELECT @@event_scheduler, @@hostname")
+    sched_on, server = cur.fetchone()
+    out = []
+    for schema, name in events:
+        q = lambda x: "`" + str(x).replace("`", "``") + "`"  # noqa: E731
+        cur.execute(f"SHOW CREATE EVENT {q(schema)}.{q(name)}")
+        row = cur.fetchone()
+        sql_mode, tz, create = row[1], row[2], row[3]
+        text = "\n".join([
+            f"-- MySQL scheduled event: {schema}.{name}",
+            f"-- Server: {server} (event_scheduler is {sched_on}) - scripted by Apex Backup Manager on {dt.datetime.now():%Y-%m-%d %H:%M}",
+            "-- To restore: run this file with the mysql client or MySQL Workbench.",
+            f"USE {q(schema)};",
+            f"SET @saved_sql_mode = @@sql_mode, @saved_time_zone = @@time_zone;",
+            f"SET sql_mode = '{sql_mode}', time_zone = '{tz}';",
+            "DELIMITER ;;",
+            f"DROP EVENT IF EXISTS {q(name)};;",
+            f"{create};;",
+            "DELIMITER ;",
+            "SET sql_mode = @saved_sql_mode, time_zone = @saved_time_zone;",
+            ""])
+        out.append((f"{schema}.{name}", text))
+    return out
+
+
+def backup_server_jobs(job, work):
+    """Script every scheduled job on the database server into <work>/<folder>/, one file per job plus
+    one file with all of them. New jobs on the server are picked up automatically on the next run."""
+    db_type = job["db_type"]
+    conn = connect_database(db_type, job["db_host"], job["db_port"], job["db_user"], job["db_pass"],
+                            None, job.get("db_auth") or "sql")
+    try:
+        scripts = mssql_job_scripts(conn) if db_type == "mssql" else mysql_event_scripts(conn)
+    finally:
+        conn.close()
+    folder = os.path.join(work, JOBS_FOLDER[db_type])
+    os.makedirs(folder, exist_ok=True)
+    ext_sep = "\r\n" if db_type == "mssql" else "\n"
+    used = set()
+    for name, text in scripts:
+        fn = safe_name(name)
+        while fn.lower() in used:
+            fn += "_"
+        used.add(fn.lower())
+        with open(os.path.join(folder, fn + ".sql"), "w", encoding="utf-8-sig", newline="") as f:
+            f.write(text)
+    with open(os.path.join(folder, "_ALL_" + JOBS_FOLDER[db_type].upper() + ".sql"), "w",
+              encoding="utf-8-sig", newline="") as f:
+        f.write(ext_sep.join(t for _, t in scripts))
+    names = [n for n, _ in scripts]
+    key = f"server_jobs_{job['id']}"  # remember the list to report jobs added / removed since last time
+    try:
+        before = json.loads(get_setting(key, "null"))
+    except ValueError:
+        before = None
+    set_setting(key, json.dumps(names))
+    label = JOBS_LABEL[db_type]
+    if not names:
+        return (f"{label}: none on this server" +
+                (" (SQL Server Express has no SQL Agent)" if db_type == "mssql" else ""), names)
+    msg = f"{label}: {len(names)} scripted to {JOBS_FOLDER[db_type]}\\"
+    if before is not None:
+        new = [n for n in names if n not in before]
+        gone = [n for n in before if n not in names]
+        if new:
+            msg += f"\n  new since last backup: {', '.join(new)}"
+        if gone:
+            msg += f"\n  no longer on the server: {', '.join(gone)}"
+    return msg, names
+
+
+# --------------------------------------------------------------------------- #
 #  Backup execution
 # --------------------------------------------------------------------------- #
 def safe_name(name):
@@ -1150,25 +1357,40 @@ def run_job(job_id, trigger="manual"):
                 message = "Folder copied successfully"
         else:
             names = job["db_names"]
-            if not names:
+            want_jobs = bool(job.get("agent_jobs")) and job["db_type"] in JOBS_FOLDER
+            if not names and not want_jobs:
                 raise ValueError("No databases selected for backup")
             work = os.path.join(dest, label)
             partial.append(work)
             os.makedirs(work, exist_ok=True)
-            if job["db_type"] == "mssql":
+            if not names:
+                results, failures = [], []
+            elif job["db_type"] == "mssql":
                 results, failures = mssql_full_backups(job, names, work, stamp)
             else:
                 results, failures = dump_full_backups(job, names, work)
+            jobs_msg, server_jobs = "", None
+            if want_jobs:
+                stop_point()
+                try:
+                    jobs_msg, server_jobs = backup_server_jobs(job, work)
+                except BackupStopped:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    stop_point()
+                    failures.append(f"{JOBS_LABEL[job['db_type']]}: "
+                                    f"{friendly_db_error(e, job['db_host'], job['db_port'])}")
             with open(os.path.join(work, "_manifest.json"), "w", encoding="utf-8") as f:
                 json.dump({"job": job["name"], "engine": job["db_type"], "host": job["db_host"],
-                           "databases": names, "taken_at": now_iso(),
-                           "succeeded": results, "failed": failures}, f, indent=2)
+                           "databases": names, "server_jobs": server_jobs, "taken_at": now_iso(),
+                           "succeeded": results + ([jobs_msg] if jobs_msg else []), "failed": failures},
+                          f, indent=2)
             for name in names:  # size of each database's backup file, for the alert email
                 sn = safe_name(name)
                 hits = [p for p in os.listdir(work) if p == sn or os.path.splitext(p)[0] == sn]
                 if hits:
                     db_files[name] = sum(dir_size(os.path.join(work, p)) for p in hits)
-            if not results:
+            if not results and not jobs_msg:
                 shutil.rmtree(work, ignore_errors=True)
                 raise AllDatabasesFailed("\n".join(failures))
             if job["compress"]:
@@ -1178,7 +1400,10 @@ def run_job(job_id, trigger="manual"):
                 shutil.rmtree(work, ignore_errors=True)
             else:
                 output = work
-            message = f"{len(results)} of {len(names)} database(s) backed up:\n" + "\n".join(results)
+            message = (f"{len(results)} of {len(names)} database(s) backed up:\n" + "\n".join(results)
+                       if names else "")
+            if jobs_msg:
+                message = (message + "\n\n" if message else "") + jobs_msg
             if failures:
                 status = "failed"
                 message += "\n\nFailed:\n" + "\n".join(failures)
@@ -1264,7 +1489,7 @@ def err(msg, code=400):
 
 
 JOB_FIELDS = ["name", "description", "job_type", "source_path", "source_user", "dest_path", "dest_user",
-              "db_type", "db_host", "db_port", "db_user", "db_name", "db_auth", "server_path", "export_format", "compress", "retention", "enabled", "files_mode"]
+              "db_type", "db_host", "db_port", "db_user", "db_name", "db_auth", "server_path", "export_format", "compress", "retention", "enabled", "files_mode", "agent_jobs"]
 SECRET_FIELDS = ["source_pass", "dest_pass", "db_pass"]
 
 
@@ -1286,7 +1511,7 @@ def validate_job(p):
             return "Database IP address / host is required"
         if p["db_type"] == "mssql" and p.get("db_auth") != "windows" and not p.get("db_user"):
             return "Enter the SQL Server login name"
-        if not p.get("db_names"):
+        if not p.get("db_names") and not (p.get("agent_jobs") and p["db_type"] in ("mssql", "mysql")):
             return "Select at least one database"
     try:
         build_trigger(p.get("schedule") or {"type": "manual"})
@@ -1305,6 +1530,7 @@ def save_job(payload, job_id=None):
     values["enabled"] = 1 if payload.get("enabled", True) else 0
     values["retention"] = int(payload.get("retention") or 0)
     values["files_mode"] = payload.get("files_mode") or "full"
+    values["agent_jobs"] = 1 if payload.get("agent_jobs") and payload.get("db_type") in ("mssql", "mysql") else 0
     values["db_port"] = int(payload["db_port"]) if payload.get("db_port") else None
     values["db_tables"] = "[]"
     values["db_names"] = json.dumps(payload.get("db_names") or [])
