@@ -709,7 +709,7 @@
     if (d.db_type === "mssql") {
       return `<b>Full .bak backup</b> of each selected database (COPY_ONLY, so your existing SQL backup chain is not affected)` +
         (sv.edition ? ` · ${esc(sv.edition)}` : "") +
-        (sv.express ? " (Express edition)." : sv.edition ? " — with SQL Server backup compression." : ".") +
+        (sv.express ? " (Express edition)." : ".") + " Not compressed: each .bak is the full size of the database's data." +
         ` The .bak files are saved at the destination at their full size.`;
     }
     const tool = d.db_type === "postgres" ? "pg_dump" : "mysqldump";

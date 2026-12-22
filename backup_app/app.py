@@ -743,16 +743,17 @@ def mssql_full_backups(job, names, work, stamp):
                 qdb = "[" + name.replace("]", "]]") + "]"
                 qpath = server_file.replace("'", "''")
                 base_sql = f"BACKUP DATABASE {qdb} TO DISK = N'{qpath}' WITH COPY_ONLY, INIT, FORMAT, CHECKSUM, STATS = 10"
-                compressed = not info["express"]
+                # Full-size .bak: NO_COMPRESSION overrides a server-wide "backup compression default" of ON
+                compressed = False
                 try:
                     with on_stop(cur.cancel):  # Stop cancels the BACKUP on the SQL Server
-                        cur.execute(base_sql + (", COMPRESSION" if compressed else ""))
+                        cur.execute(base_sql + ", NO_COMPRESSION")
                         while cur.nextset():
                             pass
                 except Exception as e:  # noqa: BLE001
                     stop_point()
-                    if compressed and "1844" in str(e):  # edition does not support compression
-                        compressed = False
+                    if "NO_COMPRESSION" in str(e):  # "'NO_COMPRESSION' is not a recognized BACKUP option"
+                        # SQL Server 2005 does not know the option (and never compresses): plain BACKUP
                         with on_stop(cur.cancel):
                             cur.execute(base_sql)
                             while cur.nextset():
