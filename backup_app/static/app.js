@@ -93,9 +93,12 @@
   const fmtBytes = b => {
     if (!b) return "0 B";
     const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
-    while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
-    return `${b.toFixed(b < 10 && i ? 1 : 0)} ${u[i]}`;
+    while (b >= 1000 && i < u.length - 1) { b /= 1024; i++; }
+    return `${i ? b.toFixed(b < 10 ? 2 : b < 100 ? 1 : 0) : b} ${u[i]}`;
   };
+  // size of the backup itself (before ZIP), and what it takes on disk
+  const runSize = r => r.data_bytes || r.size_bytes || 0;
+  const zipped = r => r.data_bytes && r.size_bytes && r.size_bytes < r.data_bytes;
   const fmtMb = mb => (mb == null ? "" : mb < 1024 ? `${mb.toFixed(1)} MB` : `${(mb / 1024).toFixed(2)} GB`);
   const parseDt = s => (s ? new Date(s.replace(" ", "T")) : null);
   function rel(s) {
@@ -512,7 +515,7 @@
             <td><b>${esc(r.job_name)}</b></td><td>${statusBadge(r.status)}</td>
             <td><span class="meta-chip">${icon(r.trigger === "scheduled" ? "calendar" : "hand")}${r.trigger === "scheduled" ? "Scheduled" : "Manual"}</span></td>
             <td class="muted">${fmtDt(r.started_at)}</td><td>${duration(r.started_at, r.finished_at)}</td>
-            <td>${r.status === "success" ? fmtBytes(r.size_bytes) : "—"}</td><td class="msg-cell">${esc(r.message)}</td></tr>`).join("")}
+            <td>${r.status === "success" ? `${fmtBytes(runSize(r))}${zipped(r) ? `<div class="small muted">ZIP ${fmtBytes(r.size_bytes)}</div>` : ""}` : "—"}</td><td class="msg-cell">${esc(r.message)}</td></tr>`).join("")}
         </tbody></table>` : emptyState("clock", "No runs found", "Backup executions will be listed here.")}
       </div>
     </div>`;
@@ -528,7 +531,8 @@
         <div class="k">Started</div><div class="v">${fmtDt(r.started_at)}</div>
         <div class="k">Finished</div><div class="v">${fmtDt(r.finished_at)}</div>
         <div class="k">Duration</div><div class="v">${duration(r.started_at, r.finished_at)}</div>
-        <div class="k">Backup size</div><div class="v">${fmtBytes(r.size_bytes)}</div>
+        <div class="k">Backup size</div><div class="v">${runSize(r) ? `<b>${fmtBytes(runSize(r))}</b> <span class="muted">(${runSize(r).toLocaleString("en-US")} bytes)</span>` : "—"}</div>
+        ${zipped(r) ? `<div class="k">Saved as ZIP</div><div class="v">${fmtBytes(r.size_bytes)} <span class="muted">(${r.size_bytes.toLocaleString("en-US")} bytes, ${Math.round(100 - r.size_bytes / r.data_bytes * 100)}% smaller)</span></div>` : ""}
         <div class="k">Output</div><div class="v">${esc(r.output_path) || "—"}</div>
       </div>
       <div class="detail-msg">${esc(r.message)}</div>`;
@@ -705,12 +709,12 @@
     if (d.db_type === "mssql") {
       return `<b>Full .bak backup</b> of each selected database (COPY_ONLY, so your existing SQL backup chain is not affected)` +
         (sv.edition ? ` · ${esc(sv.edition)}` : "") +
-        (sv.express ? " — Express edition has no native compression, ZIP is used instead." : sv.edition ? " — with SQL Server backup compression." : ".") +
-        ` All .bak files of a run are packed into <b>one ZIP</b>.`;
+        (sv.express ? " (Express edition)." : sv.edition ? " — with SQL Server backup compression." : ".") +
+        ` The .bak files are saved at the destination at their full size.`;
     }
     const tool = d.db_type === "postgres" ? "pg_dump" : "mysqldump";
     if (W.server && !sv.dump_tool) return `<b>${tool} was not found</b> on this PC, so each database will be exported table-by-table as SQL. Install ${d.db_type === "postgres" ? "PostgreSQL client tools" : "MySQL client tools"} for a native full dump.`;
-    return `<b>Full ${tool} backup</b> of each selected database (${d.db_type === "postgres" ? (d.export_format === "plain" ? "plain .sql file, restore with psql" : ".backup file, restore with pg_restore") : ".sql file"}), packed into <b>one ZIP</b> per run.`;
+    return `<b>Full ${tool} backup</b> of each selected database (${d.db_type === "postgres" ? (d.export_format === "plain" ? "plain .sql file, restore with psql" : ".backup file, restore with pg_restore") : ".sql file"}), saved at the destination at its full size.`;
   }
 
   function netCreds(prefix, title = "Network share credentials (optional)",
@@ -757,7 +761,9 @@
       <div class="grid-2">
         ${mode === "update" ? `<div class="switch-row"><div><b>Compress to ZIP</b><span class="small muted">Not used: the copy is updated in place</span></div>
           <label class="switch"><input type="checkbox" disabled><span class="slider"></span></label></div>`
-        : `<div class="switch-row"><div><b>Compress to ZIP</b><span class="small muted">Saves space, single file per run</span></div>
+        : files ? `<div class="switch-row"><div><b>Compress to ZIP</b><span class="small muted">Saves space, single file per run</span></div>`
+        : `<div class="switch-row"><div><b>Pack into one ZIP</b><span class="small muted">One file per run, same size as the backup files (not compressed). Off = plain .bak / .sql files in a folder</span></div>`}
+        ${mode === "update" ? "" : `
           <label class="switch"><input type="checkbox" data-bind="compress" ${d.compress ? "checked" : ""}><span class="slider"></span></label></div>`}
         ${mode === "update" ? "" : `<div class="switch-row"><div><b>${files ? "Number of copies" : "Keep last backups"}</b><span class="small muted">${
           mode === "chain" ? "Incremental copies before a new full copy (0 = never)" : files ? "Full copies to keep (0 = keep all)" : "0 = keep everything"}</span></div>
@@ -800,7 +806,7 @@
         ${d.job_type === "database" && d.agent_jobs && SERVER_JOBS[d.db_type] ? rv(SERVER_JOBS[d.db_type].title, `All of them, new ones included automatically (folder ${SERVER_JOBS[d.db_type].folder})`) : ""}
         ${d.job_type === "files" ? rv("Backup type", FILES_MODES[d.files_mode || "full"][0]) : ""}
         ${d.job_type === "files" && d.files_mode === "update" ? rv("Copies", "One copy, updated each run")
-          : rv("Compression", d.compress ? "ZIP" : "None") + (d.job_type === "files" && d.files_mode === "chain"
+          : rv("Compression", d.job_type === "database" ? (d.compress ? "One ZIP, not compressed (full size)" : "None: plain files in a folder") : d.compress ? "ZIP" : "None") + (d.job_type === "files" && d.files_mode === "chain"
             ? rv("Number of copies", Number(d.retention) ? `${d.retention} incremental copies, then a new full copy` : "Incremental copies only, no new full copy")
             : rv("Retention", Number(d.retention) ? `Keep last ${d.retention}` : "Keep all"))}
       </div>`;

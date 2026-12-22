@@ -334,6 +334,8 @@ def init_db():
                          ("owner_id", "INTEGER")):  # NULL = made by an administrator (before owners existed)
             if col not in cols:
                 c.execute(f"ALTER TABLE jobs ADD COLUMN {col} {ddl}")
+        if "data_bytes" not in {r[1] for r in c.execute("PRAGMA table_info(runs)")}:
+            c.execute("ALTER TABLE runs ADD COLUMN data_bytes INTEGER DEFAULT 0")  # size before ZIP
         if "owner_id" not in {r[1] for r in c.execute("PRAGMA table_info(runs)")}:
             c.execute("ALTER TABLE runs ADD COLUMN owner_id INTEGER")
             c.execute("UPDATE runs SET owner_id=(SELECT owner_id FROM jobs WHERE jobs.id=runs.job_id)")
@@ -675,11 +677,26 @@ def is_local_host(host):
 
 
 def fmt_size(n):
-    for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024:
-            return f"{n:.1f} {unit}" if unit != "B" else f"{n} B"
+    n = n or 0
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            if unit == "B":
+                return f"{int(n)} B"
+            return f"{n:.2f} {unit}" if n < 10 else f"{n:.1f} {unit}" if n < 100 else f"{n:.0f} {unit}"
         n /= 1024
-    return f"{n:.1f} TB"
+
+
+def data_size(output):
+    """Size of the backup itself: for a ZIP, the total of the files inside it (before compression)."""
+    if not output or not os.path.exists(output):
+        return 0
+    if os.path.isfile(output) and output.lower().endswith(".zip"):
+        try:
+            with zipfile.ZipFile(output) as z:
+                return sum(i.file_size for i in z.infolist())
+        except (OSError, zipfile.BadZipFile):
+            pass
+    return dir_size(output)
 
 
 def mssql_stream_file(cur, server_file, local_file):
@@ -1090,9 +1107,11 @@ def dir_size(path):
     return total
 
 
-def zip_dir(src, zip_path, arc_root):
+def zip_dir(src, zip_path, arc_root, compress=True):
+    """compress=False only bundles the files (ZIP_STORED): the ZIP is the same size as what's inside."""
     skipped = 0
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as z:
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED,
+                         allowZip64=True) as z:
         if os.path.isfile(src):
             z.write(src, os.path.join(arc_root, os.path.basename(src)))
             return 0
@@ -1314,7 +1333,7 @@ def run_job(job_id, trigger="manual"):
             (job_id, job["name"], trigger, started, "running", "Backup in progress...", job.get("owner_id")),
         ).lastrowid
 
-    status, message, size, output = "success", "", 0, ""
+    status, message, size, output, data_bytes = "success", "", 0, "", 0
     db_files, failures = {}, []
     partial = []  # what this run wrote so far; removed if the run is stopped
     try:
@@ -1396,7 +1415,7 @@ def run_job(job_id, trigger="manual"):
             if job["compress"]:
                 output = work + ".zip"
                 partial.append(output)
-                zip_dir(work, output, label)
+                zip_dir(work, output, label, compress=False)  # database backups keep their full size
                 shutil.rmtree(work, ignore_errors=True)
             else:
                 output = work
@@ -1409,11 +1428,12 @@ def run_job(job_id, trigger="manual"):
                 message += "\n\nFailed:\n" + "\n".join(failures)
         stop_point()
         size = dir_size(output) if output else 0
+        data_bytes = data_size(output) or size
         if job["job_type"] == "database" or (job.get("files_mode") or "full") == "full":
             apply_retention(dest, base, job["retention"])
     except Exception as exc:  # noqa: BLE001
         if isinstance(exc, BackupStopped) or stopping():  # a killed tool can also surface as an error
-            status, output, size, db_files = "stopped", "", 0, {}
+            status, output, size, db_files, data_bytes = "stopped", "", 0, {}, 0
             message = f"Stopped by {req['by'] or 'a user'} before it finished. " + (
                 "Files copied so far are kept in the backup copy." if job["job_type"] == "files"
                 and job.get("files_mode") == "update" else "The partial backup was removed.")
@@ -1431,15 +1451,16 @@ def run_job(job_id, trigger="manual"):
     finally:
         finished = now_iso()
         with db() as c:
-            c.execute("UPDATE runs SET finished_at=?, status=?, message=?, size_bytes=?, output_path=? WHERE id=?",
-                      (finished, status, message[:4000], size, output, run_id))
+            c.execute("UPDATE runs SET finished_at=?, status=?, message=?, size_bytes=?, data_bytes=?, "
+                      "output_path=? WHERE id=?", (finished, status, message[:4000], size, data_bytes, output, run_id))
             c.execute("UPDATE jobs SET last_run_at=?, last_status=? WHERE id=?", (finished, status, job_id))
         with running_lock:
             running_jobs.discard(job_id)
             stop_requests.pop(job_id, None)
         _run_ctx.req = None
         threading.Thread(target=send_run_alerts, daemon=True, args=(job, {
-            "status": status, "message": message, "size": size, "output": output, "started": started,
+            "status": status, "message": message, "size": size, "data": data_bytes, "output": output,
+            "started": started,
             "finished": finished, "trigger": trigger, "db_files": db_files, "failures": failures})).start()
 
 
@@ -1950,6 +1971,16 @@ def _when(s):
         return s or "—"
 
 
+def size_text(data, stored):
+    """'1.51 GB (1,624,887,296 bytes), saved as a 133 MB ZIP'"""
+    if not data:
+        return "—"
+    txt = f"{fmt_size(data)} ({data:,} bytes)"
+    if stored and stored < data:
+        txt += f", saved as a {fmt_size(stored)} ZIP"
+    return txt
+
+
 def build_alert(job, r, facts, test=False):
     """Return (subject, text, html) for one finished run."""
     from html import escape as h
@@ -1974,7 +2005,7 @@ def build_alert(job, r, facts, test=False):
                  ("Database name", ", ".join(job["db_names"]))]
     else:
         rows += [("Source folder", job.get("source_path") or "—")]
-    rows += [("Backup size", fmt_size(r.get("size") or 0) if r.get("size") else "—"),
+    rows += [("Backup size", size_text(r.get("data") or r.get("size"), r.get("size"))),
              ("Backup date", _when(r["started"]).split(",")[0]),
              ("Started", _when(r["started"])), ("Finished", _when(r["finished"])), ("Duration", took),
              ("Run type", "Scheduled" if r.get("trigger") == "scheduled" else "Manual (Run now)"),
