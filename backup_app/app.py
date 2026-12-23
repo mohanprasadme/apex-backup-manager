@@ -15,6 +15,7 @@ import os
 import re
 import glob
 import hashlib
+import io
 import secrets
 import smtplib
 import ssl
@@ -29,6 +30,8 @@ import sys
 import threading
 import time
 import traceback
+import urllib.error
+import urllib.request
 import zipfile
 
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -838,11 +841,162 @@ def find_tool(name):
     return hits[0] if hits else None
 
 
+# --------------------------------------------------------------------------- #
+#  pg_dump must be the same major version as the PostgreSQL server, or newer.
+#  Apex uses the newest pg_dump on this PC and, if the server is newer still,
+#  downloads that version's command-line tools (only the bin folder, ~30 MB).
+# --------------------------------------------------------------------------- #
+PG_TOOLS_DIR = os.path.join(DATA_DIR, "tools")
+PG_ZIP_URL = "https://get.enterprisedb.com/postgresql/postgresql-{v}-windows-x64-binaries.zip"
+_pg_tools_lock = threading.Lock()
+_tool_versions = {}
+
+
+class ToolError(RuntimeError):
+    """A message for the run log as it is (not reworded by friendly_db_error)."""
+
+
+def tool_version(path):
+    """(major, minor) of a pg_dump / mysqldump from its --version output, or (0, 0)."""
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        return (0, 0)
+    if key not in _tool_versions:
+        ver = (0, 0)
+        try:
+            out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=20,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            m = re.search(r"(\d+)(?:\.(\d+))?", out.split(")", 1)[-1] if ")" in out else out)
+            if m:
+                ver = (int(m[1]), int(m[2] or 0))
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _tool_versions[key] = ver
+    return _tool_versions[key]
+
+
+def find_pg_dump():
+    """The newest pg_dump on this PC: PATH, every PostgreSQL install, and tools Apex downloaded."""
+    cands = [shutil.which("pg_dump")]
+    cands += glob.glob(r"C:\Program Files\PostgreSQL\*\bin\pg_dump.exe")
+    cands += glob.glob(os.path.join(PG_TOOLS_DIR, "postgresql-*", "bin", "pg_dump.exe"))
+    cands = [c for c in dict.fromkeys(cands) if c and os.path.isfile(c)]
+    return max(cands, key=tool_version, default=None)
+
+
+class HttpRangeFile(io.RawIOBase):
+    """A read-only, seekable view of a file on a web server (HTTP Range requests), so zipfile can
+    pull a few files out of a big ZIP without downloading all of it."""
+
+    def __init__(self, url, block=4 << 20):
+        self.url, self.block, self.pos, self.buf, self.start = url, block, 0, b"", 0
+        with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=60) as r:
+            self.size = int(r.headers["Content-Length"])
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def tell(self):
+        return self.pos
+
+    def seek(self, off, whence=0):
+        self.pos = off if whence == 0 else self.pos + off if whence == 1 else self.size + off
+        return self.pos
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            n = self.size - self.pos
+        n = min(n, self.size - self.pos)
+        if n <= 0:
+            return b""
+        if not (self.start <= self.pos and self.pos + n <= self.start + len(self.buf)):
+            stop_point()
+            end = min(self.size, self.pos + max(n, self.block)) - 1
+            req = urllib.request.Request(self.url, headers={"Range": f"bytes={self.pos}-{end}"})
+            with urllib.request.urlopen(req, timeout=120) as r:
+                if r.status != 206:
+                    raise OSError("the download server does not support partial downloads")
+                self.buf, self.start = r.read(), self.pos
+        off = self.pos - self.start
+        data = self.buf[off:off + n]
+        self.pos += len(data)
+        return data
+
+
+def pg_zip_url(major, minor):
+    """URL of the PostgreSQL <major> Windows binaries ZIP (closest release at or below major.minor)."""
+    for mi in range(minor, -1, -1):
+        for build in (1, 2, 3):
+            url = PG_ZIP_URL.format(v=f"{major}.{mi}-{build}")
+            try:
+                with urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30) as r:
+                    if r.status == 200:
+                        return url
+            except urllib.error.HTTPError:
+                continue
+    raise OSError(f"no PostgreSQL {major} Windows download found")
+
+
+def download_pg_tools(major, minor=0):
+    """Download the PostgreSQL <major> command-line tools into the data folder; return pg_dump.exe."""
+    dest = os.path.join(PG_TOOLS_DIR, f"postgresql-{major}")
+    exe = os.path.join(dest, "bin", "pg_dump.exe")
+    with _pg_tools_lock:
+        if os.path.isfile(exe):
+            return exe
+        if os.name != "nt":
+            raise OSError("automatic download works on Windows only")
+        part = dest + ".part"
+        shutil.rmtree(part, ignore_errors=True)
+        with zipfile.ZipFile(HttpRangeFile(pg_zip_url(major, minor))) as z:
+            for info in z.infolist():
+                name = info.filename
+                if (not name.startswith("pgsql/bin/") or info.is_dir()
+                        or os.path.basename(name).lower().startswith("wx")):  # pgAdmin's GUI libraries
+                    continue
+                stop_point()
+                target = os.path.join(part, "bin", os.path.basename(name))
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                with z.open(info) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out, 1 << 20)
+        if not os.path.isfile(os.path.join(part, "bin", "pg_dump.exe")):
+            raise OSError("pg_dump.exe was not in the download")
+        shutil.rmtree(dest, ignore_errors=True)
+        os.replace(part, dest)
+        return exe
+
+
+def pg_dump_for_server(old_tool, stderr):
+    """pg_dump refused a newer server: get that server's version of pg_dump. Returns (path, note)."""
+    m = re.search(r"server version:\s*(\d+)(?:\.(\d+))?", stderr)
+    if not m:
+        return None, ""
+    major, minor = int(m[1]), int(m[2] or 0)
+    mine = re.search(r"pg_dump version:\s*(\d+)", stderr)
+    have = int(mine[1]) if mine else tool_version(old_tool)[0] if old_tool else 0
+    try:
+        exe = download_pg_tools(major, minor)
+    except BackupStopped:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise ToolError(
+            f"The PostgreSQL server is version {major}, but the newest pg_dump on this PC is version {have}, and "
+            f"pg_dump must be version {major} or newer. Apex tried to download the PostgreSQL {major} tools and "
+            f"could not ({e}). Fix: on this PC install PostgreSQL {major} from "
+            f"https://www.enterprisedb.com/downloads/postgres-postgresql-downloads and tick only "
+            f"'Command Line Tools'.") from e
+    return exe, f"downloaded PostgreSQL {major} tools to match the server"
+
+
 def dump_full_backups(job, names, work):
     """MySQL / PostgreSQL full backup via mysqldump / pg_dump (built-in SQL export as fallback)."""
     db_type, host = job["db_type"], job["db_host"]
     port = str(job["db_port"] or DEFAULT_PORTS[db_type])
-    tool = find_tool("pg_dump" if db_type == "postgres" else "mysqldump")
+    tool = find_pg_dump() if db_type == "postgres" else find_tool("mysqldump")
     results, failures = [], []
     for name in names:
         stop_point()
@@ -859,9 +1013,19 @@ def dump_full_backups(job, names, work):
                        "--routines", "--triggers", "--databases", name, "-r", out]
             if tool:
                 res = run_tool(cmd, env)
+                note = ""
+                if res.returncode != 0 and db_type == "postgres" and "version mismatch" in res.stderr:
+                    newer, note = pg_dump_for_server(tool, res.stderr)
+                    if newer:
+                        tool = cmd[0] = newer
+                        res = run_tool(cmd, env)
                 if res.returncode != 0:
                     raise RuntimeError(res.stderr.strip() or f"{os.path.basename(tool)} failed")
-                results.append(f"{name}: {os.path.basename(out)} {fmt_size(os.path.getsize(out))} ({os.path.basename(tool)})")
+                label = os.path.basename(tool)
+                if db_type == "postgres" and tool_version(tool)[0]:
+                    label = "pg_dump %d.%d" % tool_version(tool)
+                results.append(f"{name}: {os.path.basename(out)} {fmt_size(os.path.getsize(out))} ({label}"
+                               f"{'; ' + note if note else ''})")
                 continue
             # Fallback: export every table as SQL INSERT statements
             folder = os.path.join(work, safe_name(name))
@@ -878,7 +1042,7 @@ def dump_full_backups(job, names, work):
             raise
         except Exception as e:  # noqa: BLE001
             stop_point()
-            failures.append(f"{name}: {friendly_db_error(e, host, port)}")
+            failures.append(f"{name}: {e if isinstance(e, ToolError) else friendly_db_error(e, host, port)}")
     return results, failures
 
 
@@ -2700,8 +2864,8 @@ def api_db_connect():
         finally:
             conn.close()
         if db_type != "mssql":
-            tool = find_tool("pg_dump" if db_type == "postgres" else "mysqldump")
-            server = {"dump_tool": os.path.basename(tool) if tool else None}
+            tool = find_pg_dump() if db_type == "postgres" else find_tool("mysqldump")
+            server = {"dump_tool":os.path.basename(tool) if tool else None}
         return jsonify({"ok": True, "databases": dbs, "server": server})
     except Exception as e:  # noqa: BLE001
         return err("Connection failed: " + friendly_db_error(e, p.get("db_host"), p.get("db_port") or DEFAULT_PORTS.get(p.get("db_type"), "")))
